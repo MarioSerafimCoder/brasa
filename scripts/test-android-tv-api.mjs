@@ -6,6 +6,7 @@ let payload;
 const sent = [];
 const send = (_response, status, body) => sent.push({ status, body });
 const services = {
+    checkUsage: async () => {},
     profiles: async () => [{ id: "adult", name: "Adulto" }],
     catalog: async () => ({ movies: [] }),
     home: async () => ({ profile: { id: "adult" }, rows: [{ id: "movies", title: "Filmes", items: [] }] }),
@@ -14,6 +15,7 @@ const services = {
     progress: async () => null, saveProgress: async () => ({}), saveFavorite: async () => ({ favorite: true }), saveSignal: async (_profile, key, action, enabled) => ({ key, action, enabled }), savePreferences: async (_profile, value) => value, resetPersonalization: async () => ({ reset: true }), verifyPin: async () => true, stream: async () => {}
 };
 const controller = createDeviceController({
+    profileSessions: { requireProfile: async (_device, profileId) => ({ profileId }) },
     pairing: { start: async () => ({}), status: () => ({}), list: () => [], approve: async () => ({}), reject: () => ({}) },
     auth: { requireDevice: async () => ({ id: "tv", allowedProfileIds: ["adult"] }), requireProfile: (_device, id) => id },
     settingsStore: { load: async () => ({ lanAccessEnabled: true, serverName: "BRasa Sala" }), save: async (value) => value },

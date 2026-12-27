@@ -5,6 +5,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.compose.*
 import com.brasa.tv.BuildConfig
 import com.brasa.tv.app.BrasaViewModel
@@ -43,6 +46,14 @@ fun BrasaNavHost(
             updateVm.permissionReturned()
         }
     val state by vm.state.collectAsState()
+    LaunchedEffect(state.requiresProfileSelection) {
+        if (state.requiresProfileSelection && currentEntry?.destination?.route != Routes.Profiles) {
+            nav.navigate(Routes.Profiles) {
+                popUpTo(Routes.Home) { inclusive = true }
+                launchSingleTop = true
+            }
+        }
+    }
     val updateState by updateVm.state.collectAsState()
     var startupUpdateRequired by remember { mutableStateOf(false) }
     val latestState = rememberUpdatedState(state)
@@ -51,6 +62,28 @@ fun BrasaNavHost(
     val beginStartupUpdate = {
         startupUpdateRequired = true
         updateVm.check(true)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val retryRoute = currentEntry?.destination?.route
+    val retryProblem = state.connectionProblem
+    LaunchedEffect(lifecycle, retryRoute, retryProblem, state.previewMode) {
+        if (state.previewMode || retryProblem?.retryAutomatically != true ||
+            retryRoute == null || retryRoute in setOf(Routes.Pairing, Routes.Server)) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(5_000)
+                if (vm.state.value.operations.session.loading) continue
+                vm.restore { paired ->
+                    if (paired && nav.currentBackStackEntry?.destination?.route == retryRoute) {
+                        if (retryRoute == Routes.Startup) beginStartupUpdate()
+                        else if (retryRoute != Routes.Player) {
+                            vm.refreshHome()
+                            vm.refreshCatalog()
+                        }
+                    }
+                }.join()
+            }
+        }
     }
     val previewRoute =
         previewPage.takeIf {

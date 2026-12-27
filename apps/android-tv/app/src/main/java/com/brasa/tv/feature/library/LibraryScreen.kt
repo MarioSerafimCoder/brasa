@@ -61,6 +61,7 @@ fun LibraryScreen(
     onCollections: () -> Unit,
     onSearch: () -> Unit,
     onProfiles: () -> Unit,
+    onSettings: () -> Unit = {},
     onMyList: () -> Unit = {},
     onRefresh: () -> Unit,
 ) {
@@ -75,10 +76,15 @@ fun LibraryScreen(
     val source = when (type) { "series" -> catalog.series; "favorites" -> (catalog.movies + catalog.series).filter { it.favorite || it.inMyList }; else -> catalog.movies }
     val genres = remember(source) { source.flatMap(CatalogItem::genres).filter(String::isNotBlank).distinctBy(::genreIdentity).sortedBy(::genreLabel) }
     var selectedGenre by rememberSaveable(type, state.profile?.id) { mutableStateOf("Todos") }
-    var order by rememberSaveable(type, state.profile?.id) { mutableStateOf(CatalogOrder.ORIGINAL) }
+    var order by rememberSaveable(type, state.profile?.id) { mutableStateOf(if (type == "favorites") CatalogOrder.ORIGINAL else CatalogOrder.ADDED) }
     var unwatchedOnly by rememberSaveable(type, state.profile?.id) { mutableStateOf(false) }
     val focusMemory = rememberCatalogFocus("$type:${state.profile?.id}")
     val filtersFocus = remember { FocusRequester() }
+    val orderFocus = remember { FocusRequester() }
+    var showOrder by remember { mutableStateOf(false) }
+    var restoreOrder by remember { mutableStateOf(false) }
+    LaunchedEffect(showOrder, restoreOrder) { if (!showOrder && restoreOrder) { withFrameNanos { }; orderFocus.requestFocus(); restoreOrder = false } }
+    if (showOrder) CatalogOrderDialog(order, { order = it; showOrder = false; restoreOrder = true }, { showOrder = false; restoreOrder = true })
     LaunchedEffect(type, state.profile?.id) {
         if (focusMemory.selectedKey.isBlank()) {
             withFrameNanos { }
@@ -109,6 +115,7 @@ fun LibraryScreen(
             onMyList = onMyList,
             onSearch = onSearch,
             onProfiles = onProfiles,
+            onSettings = onSettings,
             profileInitials = state.profile?.initials.orEmpty(),
         )
         Spacer(Modifier.height(22.dp))
@@ -139,7 +146,7 @@ fun LibraryScreen(
         }
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            BrasaButton("Ordem: ${order.label}", { order = CatalogOrder.entries[(order.ordinal + 1) % CatalogOrder.entries.size] })
+            BrasaButton("Ordem: ${order.label}", { showOrder = true }, Modifier.focusRequester(orderFocus))
             BrasaButton("Não assistidos", { unwatchedOnly = !unwatchedOnly }, leadingIcon = if (unwatchedOnly) com.brasa.tv.designsystem.BrasaIcon.Check else null,
                 style = if (unwatchedOnly) BrasaButtonStyle.Primary else BrasaButtonStyle.Ghost)
         }

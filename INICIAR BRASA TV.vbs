@@ -22,11 +22,13 @@ End If
 ' O processo e executado oculto. O script reutiliza um servidor existente,
 ' habilita o acesso pela rede e evita criar processos duplicados.
 command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File " & Quote(launcherPath)
+If silentMode Then command = command & " -Automatic"
 exitCode = shell.Run(command, 0, True)
 
 If exitCode <> 0 Then
     Finish "Nao foi possivel iniciar o servidor ou a busca de titulos. Consulte data\brasa-launcher.log.", 16, exitCode
 End If
+If silentMode Then WScript.Quit 0
 
 port = ReadStateNumber(statePath, "port")
 If port <= 0 Then
@@ -138,10 +140,6 @@ Function Quote(value)
 End Function
 
 Sub Finish(text, icon, code)
-    If silentMode Then
-        WScript.Echo text
-    Else
-        MsgBox text, icon, "BRasa TV"
-    End If
+    If Not silentMode Then MsgBox text, icon, "BRasa TV"
     WScript.Quit code
 End Sub

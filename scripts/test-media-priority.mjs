@@ -38,7 +38,7 @@ try {
             await firstProbeGate;
         }
         const stat = await fs.stat(file);
-        return { schemaVersion: 3, duration: 100, fingerprint: { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }, video: { codec: "h264" }, audioTracks: [{ codec: "dts" }], subtitleTracks: [] };
+        return { schemaVersion: 3, duration: 100, fingerprint: { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }, video: { codec: "h264" }, audioTracks: [{ codec: "dts" }], subtitleTracks: [], chapterMarkers: [] };
     };
     let spawned = 0;
     const queue = createMediaQueue({
@@ -67,6 +67,25 @@ try {
     assert.equal(spawned, 0);
     assert.equal(items.a.status, "pending");
     assert.equal(items.b.status, "pending");
+
+    const cached = "data/prepared-media/movies/a.tv.mp4";
+    await fs.mkdir(path.dirname(path.join(root, cached)), { recursive: true });
+    await fs.writeFile(path.join(root, cached), Buffer.alloc(128));
+    const { chapterMarkers, ...legacyProbe } = items.a.probe;
+    await store.update("a", {
+        probe: legacyProbe,
+        status: "ready",
+        progress: 100,
+        preparedPath: cached,
+        output: { tvOptimized: true }
+    });
+    await queue.analyze("a", { automatic: true, prepare: true });
+    await waitFor(() => queue.snapshot().active.length === 0 && queue.snapshot().queued.length === 0);
+    assert.deepEqual(items.a.probe.chapterMarkers, []);
+    assert.equal(items.a.status, "ready");
+    assert.equal(items.a.preparedPath, cached);
+    assert.equal(items.a.output.tvOptimized, true);
+    assert.equal(spawned, 0, "a reanálise deve preservar a cópia preparada");
 
     const children = [];
     const hls = createHlsSessionManager({

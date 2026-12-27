@@ -35,72 +35,104 @@ export function createMediaStateStore(root) {
         updatedAt: ""
     });
 
-    async function load() {
-        if (state) return state;
-        const text = await fs.readFile(file, "utf8").catch(() => "");
-        if (!text) {
-            state = defaults();
-            await save();
-            return state;
+    function serialize(work) {
+        const next = queue.catch(() => {}).then(work);
+        queue = next;
+        return next;
+    }
+
+    async function readOptional(target) {
+        try { return await fs.readFile(target, "utf8"); }
+        catch (error) {
+            if (error.code === "ENOENT") return null;
+            throw error;
         }
+    }
+
+    async function replace(target, content) {
+        const temporary = target + "." + process.pid + ".tmp";
         try {
-            const parsed = JSON.parse(text);
-            const base = defaults();
-            const version = Number(parsed.version || 1);
-            const legacy = version < 2 ? { autoAnalyze: true, autoPrepare: true, cpuFallback: true, acceleration: "auto" } : {};
-            const lowLatency = version < 3 ? { hlsSegmentSeconds: 2, hlsStartBufferSeconds: 4, hlsTargetBufferSeconds: 30, hlsMaxBufferSeconds: 90 } : {};
-            const playbackFirst = version < 4 ? { autoPrepare: false } : {};
-            const stablePlayback = version < 5 ? { hlsStartBufferSeconds: 12 } : {};
-            state = {
-                ...base,
-                ...parsed,
-                version: 5,
-                settings: { ...base.settings, ...parsed.settings, ...legacy, ...lowLatency, ...playbackFirst, ...stablePlayback }
-            };
-            if (version < 5) await save();
-        } catch {
-            await fs.copyFile(file, `${file}.corrupt-${Date.now()}`).catch(() => {});
-            const recovered = await fs.readFile(backup, "utf8").then(JSON.parse).catch(defaults);
-            state = { ...defaults(), ...recovered, version: 5, settings: { ...defaults().settings, ...recovered.settings, autoPrepare: false, hlsStartBufferSeconds: 12 } };
-            await save();
+            await fs.writeFile(temporary, content, "utf8");
+            await fs.rename(temporary, target);
+        } finally {
+            await fs.rm(temporary, { force: true }).catch(() => {});
         }
+    }
+
+    async function commit(next, previous) {
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        if (previous !== null) await replace(backup, previous);
+        const saved = { ...next, updatedAt: new Date().toISOString() };
+        await replace(file, JSON.stringify(saved, null, 2) + "\n");
+        state = saved;
+        return saved;
+    }
+
+    async function read() {
+        if (state) return state;
+        const text = await readOptional(file);
+        if (text === null) {
+            const backupText = await readOptional(backup);
+            return commit(backupText === null ? defaults() : migrate(JSON.parse(backupText)), null);
+        }
+        let parsed;
+        try { parsed = JSON.parse(text); }
+        catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            const backupText = await readOptional(backup);
+            const recovered = backupText === null ? defaults() : migrate(JSON.parse(backupText));
+            await fs.copyFile(file, file + ".corrupt-" + Date.now());
+            return commit(recovered, null);
+        }
+        const migrated = migrate(parsed);
+        if (parsed.version !== migrated.version) return commit(migrated, text);
+        state = migrated;
         return state;
     }
 
-    function save() {
-        queue = queue.then(async () => {
-            const temporary = `${file}.${process.pid}.tmp`;
-            const previous = await fs.readFile(file, "utf8").catch(() => "");
-            if (previous) await fs.writeFile(backup, previous, "utf8");
-            state.updatedAt = new Date().toISOString();
-            await fs.writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`);
-            await fs.rename(temporary, file);
+    function migrate(parsed) {
+        const base = defaults();
+        const version = Number(parsed.version || 1);
+        const settings = { ...base.settings, ...parsed.settings };
+        if (version < 2) Object.assign(settings, { autoAnalyze: true, autoPrepare: true, cpuFallback: true, acceleration: "auto" });
+        if (version < 3) Object.assign(settings, { hlsSegmentSeconds: 2, hlsTargetBufferSeconds: 30, hlsMaxBufferSeconds: 90 });
+        if (version < 4) settings.autoPrepare = false;
+        if (version < 5) settings.hlsStartBufferSeconds = 12;
+        return { ...base, ...parsed, version: 5, settings };
+    }
+
+    function load() { return state ? Promise.resolve(state) : serialize(read); }
+    function change(mutate) {
+        return serialize(async () => {
+            const current = await read();
+            return commit(mutate(current), await readOptional(file));
         });
-        return queue;
     }
 
     return {
         load,
-        save,
-        get: async (key) => (await load()).items[key],
+        save: () => change(current => current),
+        get: async key => (await load()).items[key],
         all: load,
         update: async (key, patch) => {
-            const current = await load();
-            current.items[key] = { ...(current.items[key] || {}), ...patch, updatedAt: new Date().toISOString() };
-            await save();
-            return current.items[key];
+            const next = await change(current => ({
+                ...current,
+                items: {
+                    ...current.items,
+                    [key]: { ...current.items[key], ...patch, updatedAt: new Date().toISOString() }
+                }
+            }));
+            return next.items[key];
         },
-        remove: async (key) => {
-            const current = await load();
-            delete current.items[key];
-            await save();
-        },
+        remove: key => change(current => {
+            const items = { ...current.items };
+            delete items[key];
+            return { ...current, items };
+        }),
         settings: async () => (await load()).settings,
-        setSettings: async (input) => {
-            const current = await load();
-            current.settings = { ...current.settings, ...input };
-            await save();
-            return current.settings;
+        setSettings: async input => {
+            const next = await change(current => ({ ...current, settings: { ...current.settings, ...input } }));
+            return next.settings;
         }
     };
 }

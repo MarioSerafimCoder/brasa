@@ -75,9 +75,9 @@ export function buildPersonalizedHome(catalog, state = {}) {
     const forYou = diverse(scored.filter((entry) => entry.score > 0).map((entry) => ({ ...entry.item, recommendationReason: recommendationReason(entry.item, positiveSeeds) })), 24);
     const engagedSeries = series.filter((item) => resolveSeriesContinuation(item).watched || favoriteKeys.has(item.mediaKey));
     const newEpisodes = engagedSeries.filter((item) => {
-        const latestAdded = orderedEpisodes(item).map((episode) => Date.parse(episode.addedAt || 0)).reduce((max, value) => Math.max(max, value || 0), 0);
-        const latestWatch = orderedEpisodes(item).map((episode) => Date.parse(episode.progress?.updatedAt || 0)).reduce((max, value) => Math.max(max, value || 0), 0);
-        return latestAdded > latestWatch && orderedEpisodes(item).some((episode) => !isCompleted(episode));
+        const latestAdded = orderedEpisodes(item).filter((episode) => !isCompleted(episode)).map((episode) => Date.parse(episode.addedAt || "")).reduce((max, value) => Math.max(max, value || 0), 0);
+        const latestWatch = orderedEpisodes(item).map((episode) => Date.parse(episode.progress?.updatedAt || "")).reduce((max, value) => Math.max(max, value || 0), 0);
+        return latestAdded > latestWatch;
     }).map((item) => ({ ...item, newEpisode: true }));
     const likedSeed = positiveSeeds.find((item) => ratings[item.mediaKey] === "like");
     const because = likedSeed ? forYou.filter((item) => item.mediaKey !== likedSeed.mediaKey && features(item).some((feature) => features(likedSeed).includes(feature))).slice(0, 18) : [];
@@ -101,26 +101,80 @@ export function buildPersonalizedHome(catalog, state = {}) {
     return { profile: catalog.profile, rows };
 }
 
-export function searchCatalog(catalog, query) {
-    const term = normalized(query);
-    if (!term) return [];
-    const episodeParents = new Map();
-    for (const series of catalog.series || []) for (const episode of orderedEpisodes(series)) episodeParents.set(episode.mediaKey, series);
-    const candidates = [...(catalog.movies || []), ...(catalog.series || []), ...episodeParents.keys()].map((value) => typeof value === "string" ? { item: findEpisode(catalog.series, value), parent: episodeParents.get(value) } : { item: value, parent: null });
-    const matched = candidates.map(({ item, parent }, index) => ({ item: parent || item, index, rank: searchRank(item, term), episode: parent ? item : null })).filter((entry) => entry.rank < 99)
-        .sort((a, b) => a.rank - b.rank || a.index - b.index);
-    const unique = [];
-    for (const entry of matched) if (!unique.some((candidate) => candidate.mediaKey === entry.item.mediaKey)) unique.push(entry.episode ? { ...entry.item, searchHint: `Inclui ${episodeCode(entry.episode)} · ${entry.episode.title}` } : entry.item);
-    return unique.slice(0, 80);
+export function createTvSearchIndex(library) {
+    const records = [], grams = new Map(), tokens = new Map();
+    const add = (item, parent, type) => {
+        const title = normalized(item.title), original = normalized(item.originalTitle);
+        const words = new Set([title, original].flatMap((value) => value.split(/\s+/)).filter(Boolean));
+        const values = [title, original, normalized(item.overview), normalized(item.franchise), ...(item.themes || []).map(normalized), ...(item.genres || []).map(normalized),
+            ...(item.cast || []).map(normalized), ...(item.directors || []).map(normalized)];
+        const index = records.length;
+        records.push({ item, parent, type, title, original, words, values });
+        for (const gram of new Set(values.flatMap(trigrams))) addPosting(grams, gram, index);
+        for (const word of words) for (const key of deletionKeys(word)) addPosting(tokens, key, index);
+    };
+    library.movies.forEach((item) => add(item, null, "movie"));
+    library.series.forEach((item) => add(item, null, "series"));
+    library.series.forEach((parent) => orderedEpisodes(parent).forEach((item) => add(item, parent, "episode")));
+    return {
+        query(query, allowed = () => true) {
+            const term = normalized(query);
+            if (!term) return [];
+            const postings = trigrams(term).map((gram) => grams.get(gram) || new Set());
+            let candidates = records.keys();
+            if (postings.length) {
+                postings.sort((a, b) => a.size - b.size);
+                const matches = new Set([...postings[0]].filter((index) => postings.every((posting) => posting.has(index))));
+                if (term.length >= 5) {
+                    for (const key of deletionKeys(term)) for (const index of tokens.get(key) || []) matches.add(index);
+                }
+                candidates = matches;
+            }
+            const ranked = [];
+            for (const index of candidates) {
+                const record = records[index];
+                const rank = searchRank(record, term);
+                if (rank < 99 && allowed(record)) ranked.push({ ...record, index, rank });
+            }
+            ranked.sort((a, b) => a.rank - b.rank || a.index - b.index);
+            const seen = new Set();
+            return ranked.filter(({ item, parent, type }) => {
+                const key = parent ? "series:" + parent.id : type + ":" + item.id;
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
+        },
+    };
 }
 
-function searchRank(item, term) {
-    const title = normalized(item?.title), original = normalized(item?.originalTitle);
+export function searchCatalog(catalog, query) {
+    return createTvSearchIndex({ movies: catalog.movies || [], series: catalog.series || [] }).query(query).slice(0, 80)
+        .map(({ item, parent }) => parent ? { ...parent, searchHint: `Inclui ${episodeCode(item)} · ${item.title}` } : item);
+}
+
+export function tvEpisodeSearchHint(item) {
+    return `Inclui ${episodeCode(item)} · ${item.title}`;
+}
+
+function trigrams(value) {
+    return Array.from({ length: Math.max(0, value.length - 2) }, (_, index) => value.slice(index, index + 3));
+}
+
+function deletionKeys(value) {
+    return new Set([value, ...Array.from({ length: value.length }, (_, index) => value.slice(0, index) + value.slice(index + 1))]);
+}
+
+function addPosting(map, key, index) {
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(index);
+}
+
+function searchRank({ title, original, values, words }, term) {
     if (title === term || original === term) return 0;
     if (title.startsWith(term) || original.startsWith(term)) return 1;
-    const values = [title, original, normalized(item?.overview), ...(item?.genres || []).map(normalized), ...(item?.cast || []).map(normalized), ...(item?.directors || []).map(normalized)];
     if (values.some((value) => value.includes(term))) return 2;
-    if (term.length >= 5 && [title, original].some((value) => value.split(/\s+/).some((token) => editDistanceAtMostOne(token, term)))) return 3;
+    if (term.length >= 5 && [...words].some((token) => editDistanceAtMostOne(token, term))) return 3;
     return 99;
 }
 
@@ -144,4 +198,3 @@ function row(id, title, type, items) { return { id, title, type, items }; }
 function normalized(value) { return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("pt-BR").replace(/[^a-z0-9]+/g, " ").trim(); }
 function pad(value) { return String(Number(value) || 0).padStart(2, "0"); }
 function episodeCode(item) { return `T${pad(item.seasonNumber)} · E${pad(item.episodeNumber)}`; }
-function findEpisode(series, key) { return series.flatMap(orderedEpisodes).find((episode) => episode.mediaKey === key); }

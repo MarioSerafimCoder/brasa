@@ -27,6 +27,18 @@ try {
     const changed = await store.get("movie:0", { ...probe, fingerprint: { ...probe.fingerprint, size: 4444 } });
     assert.equal(changed.stale, true);
     assert.deepEqual(changed.markers, embedded, "arquivo substituído não usa tempos antigos");
+    const seasonKey = "season:show:1";
+    const withCredits = { ...probe, chapterMarkers: [{ ...markers[1], source: "embedded-chapter" }] };
+    await store.saveIntro("episode:a", markers[0], withCredits);
+    assert.deepEqual((await store.get("episode:b", withCredits, seasonKey)).markers, withCredits.chapterMarkers);
+    const applied = await store.saveIntro("episode:a", markers[0], withCredits, seasonKey);
+    assert.deepEqual(applied[1], withCredits.chapterMarkers[0]);
+    assert.deepEqual((await store.get("episode:b", withCredits, seasonKey)).markers, applied);
+    assert.deepEqual((await store.get("episode:b", withCredits, "season:show:2")).markers, withCredits.chapterMarkers);
+    assert.deepEqual((await store.get("episode:b", probe, seasonKey)).markers, embedded);
+    assert.equal((await store.get("episode:b", { ...probe, duration: 30, chapterMarkers: [] }, seasonKey)).markers.length, 0);
+    await store.save("episode:b", [], withCredits);
+    assert.deepEqual((await store.get("episode:b", withCredits, seasonKey)).markers, []);
     for (const invalid of [[{kind:"intro",startMs:-1,endMs:10}], [{kind:"intro",startMs:20,endMs:10}], [{kind:"credits",startMs:0,endMs:1200001}], [markers[0], markers[0]], [{...markers[0],endMs:1150000},markers[1]], [{kind:"unknown",startMs:0,endMs:1}]]) {
         assert.throws(() => validatePlaybackMarkers(invalid, 1200000));
     }

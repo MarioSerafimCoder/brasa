@@ -31,7 +31,7 @@ import com.brasa.tv.designsystem.MediaCardFormat
 import com.brasa.tv.designsystem.LocalCardDensity
 
 @Composable
-fun CatalogScreen(state: BrasaUiState, onItem: (CatalogItem) -> Unit, onBack: () -> Unit) {
+fun CatalogScreen(state: BrasaUiState, onItem: (CatalogItem) -> Unit, onBack: () -> Unit, onLoadMore: () -> Unit = {}) {
     BackHandler(onBack = onBack)
     val row = state.selectedRow
     val focusMemory = rememberCatalogFocus("row:${state.profile?.id}:${row?.id}")
@@ -42,7 +42,7 @@ fun CatalogScreen(state: BrasaUiState, onItem: (CatalogItem) -> Unit, onBack: ()
         BrasaTopBar(Modifier.padding(top = BrasaSpacing.x2), active = row?.title.orEmpty(), onHome = onBack, profileInitials = state.profile?.initials.orEmpty())
         Spacer(Modifier.height(BrasaSpacing.x4))
         Text(row?.title ?: "Biblioteca", color = Color.White, fontSize = BrasaType.page, fontWeight = FontWeight.ExtraBold)
-        Text("${row?.items?.size ?: 0} títulos", color = BrasaTextMuted, fontSize = BrasaType.metadata)
+        Text(if (row?.nextOffset == null) "${row?.items?.size ?: 0} títulos" else "${row.items.size}+ títulos", color = BrasaTextMuted, fontSize = BrasaType.metadata)
         Spacer(Modifier.height(BrasaSpacing.x3))
         LazyVerticalGrid(
             state = gridState,
@@ -54,6 +54,9 @@ fun CatalogScreen(state: BrasaUiState, onItem: (CatalogItem) -> Unit, onBack: ()
             items(row?.items.orEmpty(), key = { it.mediaKey.ifBlank { it.id } }) { item ->
                 val key = item.mediaKey.ifBlank { item.id }
                 MediaCard(item, { focusMemory.select(key); onItem(item) }, modifier = focusMemory.modifier(key), format = MediaCardFormat.Poster)
+            }
+            if (row?.nextOffset != null) item(key = "more:" + row.nextOffset) {
+                androidx.tv.material3.Button(onClick = onLoadMore) { Text("Carregar mais") }
             }
         }
     }

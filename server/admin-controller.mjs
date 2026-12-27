@@ -1,6 +1,6 @@
 import { NotFoundError, ValidationError } from "./app-errors.mjs";
 
-export function createAdminController({ auth, logs, services, readBody, send, syncCoordinator, libraryHealth, mediaQueue, mediaStore, deviceAdmin, getPort, getHost }) {
+export function createAdminController({ auth, logs, services, parental, readBody, send, syncCoordinator, libraryHealth, mediaQueue, mediaStore, deviceAdmin, getPort, getHost }) {
     return async function handle(request, response, url) {
         const method = request.method, path = decodeURIComponent(url.pathname), decodedPath = path, write = ["POST", "PUT", "PATCH", "DELETE"].includes(method), identity = request.socket?.remoteAddress || "local";
         if (path === "/api/admin/status" && method === "GET") return success(response, await auth.status(request));
@@ -14,7 +14,7 @@ export function createAdminController({ auth, logs, services, readBody, send, sy
         if (path === "/api/admin/library" && method === "GET") return success(response, await services.library(Object.fromEntries(url.searchParams)));
         if (path === "/api/admin/library/sync" && method === "POST") { syncCoordinator.requestSync("admin"); await logs.add({ category: "sync", action: "sync-requested", message: "Sincronização solicitada pelo painel." }); return success(response, syncCoordinator.getStatus(), 202); }
         if (path.startsWith("/api/admin/library/audit/") && method === "POST") { const type = path.split("/").at(-1); if (type === "cancel") return success(response, { cancelled: libraryHealth.cancel() }); if (!["quick", "full"].includes(type)) throw new ValidationError("Tipo de auditoria inválido."); const operation = await libraryHealth.audit(type); await logs.add({ category: "library", action: `audit-${type}`, message: "Auditoria iniciada." }); return success(response, operation, 202); }
-        const libraryMatch = decodedPath.match(/^\/api\/admin\/library\/(movie|episode):([^/]+)(?:\/(.+))?$/);
+        const libraryMatch = decodedPath.match(/^\/api\/admin\/library\/(movie|series|episode):([^/]+)(?:\/(.+))?$/);
         if (libraryMatch) { const mediaKey = `${libraryMatch[1]}:${decodeURIComponent(libraryMatch[2])}`, action = libraryMatch[3] || ""; if (action === "markers") {
             if (method === "GET") return success(response, await services.playbackMarkers(mediaKey));
             if (method === "PUT" || method === "DELETE") {
@@ -42,6 +42,21 @@ export function createAdminController({ auth, logs, services, readBody, send, sy
         if (pairingMatch && method === "POST") { const [, id, action] = pairingMatch, result = action === "approve" ? await deviceAdmin.approve(id, await readBody(request)) : await deviceAdmin.reject(id); await logs.add({ category: "devices", action: `pairing-${action}`, message: `Pareamento de dispositivo ${action === "approve" ? "aprovado" : "recusado"}.` }); return success(response, result); }
         const deviceMatch = path.match(/^\/api\/admin\/devices\/([A-Za-z0-9_-]{12,80})(?:\/(revoke))?$/);
         if (deviceMatch) { const [, id, action] = deviceMatch; if (method === "PUT" && !action) return success(response, await deviceAdmin.updateDevice(id, await readBody(request))); if (method === "POST" && action === "revoke") { const result = await deviceAdmin.revokeDevice(id); await logs.add({ category: "devices", action: "device-revoked", message: "Dispositivo revogado." }); return success(response, result); } if (method === "DELETE" && !action) { const result = await deviceAdmin.removeDevice(id); await logs.add({ category: "devices", action: "device-removed", message: "Dispositivo removido." }); return success(response, result); } }
+        if (path === "/api/admin/parental" && method === "GET") return success(response, await parental.settings());
+        if (path === "/api/admin/parental/code" && method === "PUT") {
+            const result = await parental.setCode((await readBody(request)).code);
+            await logs.add({ category: "profiles", action: "parental-code-changed", message: "Código parental atualizado." });
+            return success(response, result);
+        }
+        if (path === "/api/admin/parental/groups" && method === "PUT") return success(response, await parental.groups((await readBody(request)).groups));
+        const parentalProfile = path.match(/^\/api\/admin\/parental\/profiles\/([a-z0-9-]+)\/(content|monitoring|extend)$/);
+        if (parentalProfile) {
+            const [, id, action] = parentalProfile;
+            if (action === "content" && method === "GET") return success(response, await parental.content(id, Object.fromEntries(url.searchParams)));
+            if (action === "content" && method === "PUT") return success(response, await parental.decide(id, await readBody(request)));
+            if (action === "monitoring" && method === "GET") return success(response, await parental.monitoring(id));
+            if (action === "extend" && method === "POST") return success(response, await parental.extend(id));
+        }
         if (path === "/api/admin/profiles" && method === "GET") return success(response, await services.profiles.list());
         if (path === "/api/admin/profiles" && method === "POST") { const profile = await services.profiles.create(await readBody(request)); await logs.add({ category: "profiles", action: "profile-created", message: `Perfil ${profile.id} criado.` }); return success(response, profile, 201); }
         const profileMatch = path.match(/^\/api\/admin\/profiles\/([a-z0-9-]+)(?:\/(clear-favorites|clear-progress|clear-history|reset-preferences))?$/); if (profileMatch) { const [, id, action] = profileMatch; if (method === "PUT" && !action) return success(response, await services.profiles.update(id, await readBody(request))); if (method === "DELETE" && !action) return success(response, await services.profiles.remove(id)); if (method === "POST" && action) return success(response, await services.profiles.clear(id, action)); }

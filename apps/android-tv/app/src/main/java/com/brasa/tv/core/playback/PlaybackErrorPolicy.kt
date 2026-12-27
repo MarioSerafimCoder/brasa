@@ -22,6 +22,8 @@ object PlaybackErrorPolicy {
         if (cause<FileNotFoundException>(error) != null || error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND)
             return missing(hls)
         return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_TIMEOUT -> PlaybackErrorDecision(PlaybackErrorAction.RETRY,
+                "A TV demorou a responder durante a reprodução. Tentando retomar do ponto assistido.")
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> temporary()
             PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> PlaybackErrorDecision(PlaybackErrorAction.RENEW_STREAM, "O trecho de streaming expirou. Preparando novamente no ponto assistido.")
             PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> PlaybackErrorDecision(PlaybackErrorAction.STOP, "A TV não tem permissão para acessar este vídeo. Confira o pareamento e as permissões no computador.")

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { slugify, fileExists } from "./sync-normalization.mjs";
+import { slugify } from "./sync-normalization.mjs";
 
 export function createMovieArtwork({
   rootDir,
@@ -18,9 +18,9 @@ export function createMovieArtwork({
         "poster",
         omdb.Title,
         omdb.Year,
-      );
+      ).catch(() => "");
     }
-    if (!poster) poster = await resolvePoster(omdb, fileName);
+    if (!poster) poster = await resolvePoster(omdb, fileName).catch(() => "");
     if (tmdb?.backdrop_path) {
       console.log(`BRasa: baixando backdrop de "${fileName}"...`);
       backdrop = await downloadTmdbImage(
@@ -28,7 +28,7 @@ export function createMovieArtwork({
         "backdrop",
         omdb.Title,
         omdb.Year,
-      );
+      ).catch(() => "");
     }
     return { poster, backdrop };
   }
@@ -36,9 +36,10 @@ export function createMovieArtwork({
   async function downloadTmdbImage(imagePath, type, title, year) {
     const relativePath = `assets/${type === "poster" ? "posters" : "backdrops"}/${slugify(`${title}-${year || ""}-${type}`)}.jpg`,
       absolutePath = path.join(rootDir, relativePath);
-    if ((await fileExists(absolutePath)) || isDryRun) return relativePath;
+    if ((await isNonemptyFile(absolutePath)) || isDryRun) return relativePath;
     const response = await fetch(
         `https://image.tmdb.org/t/p/${type === "poster" ? "w780" : "w1280"}${imagePath}`,
+        { signal: AbortSignal.timeout(10_000) },
       ),
       mime = response.headers.get("content-type") || "";
     if (!response.ok || !mime.startsWith("image/")) return "";
@@ -57,10 +58,10 @@ export function createMovieArtwork({
     const relativePath = `assets/posters/${slug}${extension}`;
     const absolutePath = path.join(rootDir, relativePath);
 
-    if (await fileExists(absolutePath)) return relativePath;
+    if (await isNonemptyFile(absolutePath)) return relativePath;
     if (isDryRun) return relativePath;
 
-    const response = await fetch(omdb.Poster);
+    const response = await fetch(omdb.Poster, { signal: AbortSignal.timeout(10_000) });
     const mime = response.headers.get("content-type") || "";
     if (!response.ok || !mime.startsWith("image/")) {
       console.log(`BRasa: nao consegui baixar poster de "${fileName}".`);
@@ -74,4 +75,9 @@ export function createMovieArtwork({
   }
 
   return { resolveMovieArtwork, downloadTmdbImage, resolvePoster };
+}
+
+async function isNonemptyFile(file) {
+  const stat = await fs.stat(file).catch(() => null);
+  return Boolean(stat?.isFile() && stat.size > 0);
 }

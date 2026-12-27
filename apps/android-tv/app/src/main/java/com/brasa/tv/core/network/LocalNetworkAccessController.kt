@@ -4,10 +4,28 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import java.net.Inet4Address
 
 data class LocalConnectionDetails(val type:String="unknown",val frequencyMhz:Int=0,val frequencyBand:String="Não disponível")
 
 class LocalNetworkAccessController(private val context:Context){
+    fun nearbyIpv4Addresses(): List<String> {
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val network = manager.activeNetwork ?: return emptyList()
+        val link = manager.getLinkProperties(network) ?: return emptyList()
+        return link.linkAddresses.flatMap { local ->
+            val address = local.address as? Inet4Address ?: return@flatMap emptyList()
+            if (!address.isSiteLocalAddress || local.prefixLength >= 31) return@flatMap emptyList()
+            val parts = address.address.map { it.toInt() and 255 }
+            val size = 1 shl (32 - local.prefixLength.coerceAtLeast(24))
+            val start = parts.last() / size * size
+            val prefix = parts.take(3).joinToString(".")
+            ((start + 1) until (start + size - 1))
+                .filter { it != parts.last() }
+                .sortedBy { kotlin.math.abs(it - parts.last()) }
+                .map { "$prefix.$it" }
+        }.distinct()
+    }
     fun isLocalNetworkAvailable():Boolean { val manager=context.getSystemService(ConnectivityManager::class.java);val network=manager.activeNetwork?:return false;val caps=manager.getNetworkCapabilities(network)?:return false;return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)||caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) }
     @Suppress("DEPRECATION")
     fun connectionDetails():LocalConnectionDetails{

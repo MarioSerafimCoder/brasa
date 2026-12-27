@@ -78,11 +78,11 @@ internal fun rememberPlayerListener(
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 playRequested = playWhenReady
+                revealControls()
             }
 
             override fun onIsPlayingChanged(value: Boolean) {
                 isPlaying = value
-                revealControls()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -127,6 +127,8 @@ internal fun rememberPlayerListener(
                         ended = true
                         controlsVisible = true
                     }
+                } else if (playbackState == Player.STATE_READY) {
+                    ended = false
                 }
             }
 

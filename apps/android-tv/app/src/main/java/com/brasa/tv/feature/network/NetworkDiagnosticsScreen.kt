@@ -17,13 +17,13 @@ import androidx.tv.material3.Text
 import com.brasa.tv.designsystem.*
 import java.util.Locale
 
-@Composable fun NetworkDiagnosticsScreen(state:NetworkDiagnosticsState,onLoad:()->Unit,onProfile:(String)->Unit,onRun:()->Unit,onCancel:()->Unit,onBack:()->Unit){
+@Composable fun NetworkDiagnosticsScreen(state:NetworkDiagnosticsState,onLoad:()->Unit,onProfile:(String)->Unit,onRun:()->Unit,onCancel:()->Unit,onHome:()->Unit,onBack:()->Unit){
     BackHandler{if(state.running)onCancel()else onBack()};androidx.compose.runtime.LaunchedEffect(Unit){onLoad()}
     AmbientBackground{Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=BrasaSpacing.safe)){
-        BrasaTopBar(Modifier.padding(top=BrasaSpacing.x2),active="Diagnóstico",onHome=onBack)
+        BrasaTopBar(Modifier.padding(top=BrasaSpacing.x2),active="Diagnóstico",onHome={if(state.running)onCancel();onHome()})
         Spacer(Modifier.height(BrasaSpacing.x3));Text("Diagnóstico de rede",color=Color.White,fontSize=BrasaType.page,fontWeight=FontWeight.ExtraBold);Text("Mede a conexão entre esta TV e o computador, sem carregar um filme.",color=BrasaTextMuted,fontSize=BrasaType.body)
         Spacer(Modifier.height(BrasaSpacing.x3));Row(horizontalArrangement=Arrangement.spacedBy(BrasaSpacing.x2)){
-            InfoCard("Servidor",state.server?.serverUrl?.ifBlank{state.server?.message}.orEmpty().ifBlank{"Indisponível"});InfoCard("Conexão da TV",connectionLabel(state.local));InfoCard("Interface do computador",state.server?.connectionLabel?:"Não identificada")
+            InfoCard("Servidor",if(state.loading) "Consultando…" else if(state.serverAvailable) state.server?.serverUrl.orEmpty().ifBlank{"Conectado"} else "Indisponível");InfoCard("Conexão da TV",connectionLabel(state.local));InfoCard("Interface do computador",state.server?.connectionLabel?:"Não identificada")
         }
         Spacer(Modifier.height(BrasaSpacing.x2));Panel("Teste de convivência"){
             Text("Escolha um perfil e, durante os 60 segundos, use celulares e outros aparelhos normalmente. O servidor limita o tráfego ao bitrate exato do perfil.",color=BrasaTextMuted,fontSize=BrasaType.metadata)

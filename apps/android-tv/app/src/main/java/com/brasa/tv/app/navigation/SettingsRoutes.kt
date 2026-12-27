@@ -66,6 +66,7 @@ internal fun NavGraphBuilder.settingsRoutes(
             networkVm::selectProfile,
             networkVm::runTest,
             networkVm::cancel,
+            onHome = { nav.navigate(Routes.Home) { popUpTo(Routes.Home); launchSingleTop = true } },
         ) {
             nav.popBackStack()
         }

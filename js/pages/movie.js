@@ -1,14 +1,15 @@
+import { bindKidsPlayback } from "../services/kids-playback.js";
 // ==========================================================
 // BRasa
 // Movie Page Controller
 // ==========================================================
 
-import { getMovieById, getMovies } from "../../data/movies.js";
-import { getEpisodeById, getSeriesById } from "../../data/series.js";
-import { getAvailableMovies } from "../../data/movies.js";
+import { getMovieById, getMovies } from "../services/web-catalog.js";
+import { getEpisodeById, getSeriesById } from "../services/web-catalog.js";
+import { getAvailableMovies } from "../services/web-catalog.js";
 import { applyPreferences, getPreferences } from "../utils/preferences.js";
 import { isFavorite, toggleFavorite } from "../utils/favorites.js";
-import { filterContentByProfile, initializeProfiles } from "../utils/profiles.js";
+import { filterContentByProfile, getActiveProfile, initializeProfiles } from "../utils/profiles.js";
 import { escapeAttribute, escapeHtml } from "../utils/html.js";
 import { installPageTransitions, navigateTo } from "../utils/navigation.js";
 import { getWatchProgress, saveWatchProgress } from "../utils/progress.js";
@@ -68,6 +69,7 @@ const params = new URLSearchParams(window.location.search);
 const movieId = Number(params.get("id"));
 const episodeId = params.get("episode");
 
+let stopKidsTracking;
 let currentMovie = null;
 let controlsTimer = null;
 let isSeeking = false;
@@ -101,7 +103,7 @@ function loadMovie() {
     preferences = getPreferences();
 
     if (!filterContentByProfile([movie]).length) {
-        showUnavailableMovie("Este conteúdo não está disponível para o perfil Laura.");
+        showUnavailableMovie("Este conteúdo não está disponível para o perfil infantil.");
         return;
     }
 
@@ -144,10 +146,23 @@ function loadMovie() {
     subtitleDelay = Number(preferences.subtitleSync || 0);
     subtitleDelayValue.textContent = `${subtitleDelay.toFixed(1)}s`;
 
+    stopKidsTracking?.();
+    const profileKind = document.documentElement.dataset.profileKind;
+    if (profileKind === "kids") {
+        const key = movie.isEpisode ? `episode:${movie.id}` : `movie:${movie.id}`;
+        stopKidsTracking = bindKidsPlayback(player, key, "/api/web/kids/playback", async (route, body) => {
+            const response = await fetch(route, { method: "POST", headers: { "Content-Type": "application/json", "X-BRasa-Request": "1" }, body: JSON.stringify(body) });
+            if (!response.ok) {
+                const { message } = await response.json();
+                throw Object.assign(new Error(message), { status: response.status });
+            }
+        });
+    }
     source.src = resolveAssetUrl(movie.video);
     source.type = getVideoMimeType(movie.video);
     player.load();
-    configureMediaPreparation(movie);
+    if (profileKind !== "kids") configureMediaPreparation(movie);
+    else mediaPreparation.hidden = true;
 
     showPlayerStatus("");
     configureSubtitleControls();
@@ -919,6 +934,8 @@ document.addEventListener("keydown", (event) => {
 loadMovie();
 
 function startNextEpisodeCountdown() {
+    const profile = getActiveProfile();
+    if (profile?.kind === "kids" && profile.kidsPolicy?.autoplayNext !== true) return;
     if (!currentMovie?.nextEpisodeId) return;
     if (nextEpisodeCountdown) return;
 

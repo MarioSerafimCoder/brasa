@@ -48,4 +48,16 @@ class ProgressOutbox(file: File, private val json: Json) {
         if (remaining.size != entries.size) write(remaining)
     } }
     suspend fun clear(destination: ProgressDestination) = withContext(Dispatchers.IO) { mutex.withLock { write(read().filterNot { it.destination == destination }) } }
+
+    suspend fun move(previous: ProgressDestination, next: ProgressDestination) = withContext(Dispatchers.IO) {
+        require(previous.deviceId == next.deviceId)
+        mutex.withLock {
+            val entries = read()
+            if (entries.none { it.destination == previous }) return@withLock
+            val moved = entries.filter { it.destination == previous || it.destination == next }
+                .groupBy { it.profileId to it.mediaKey }
+                .values.map { versions -> versions.maxBy { it.value.updatedAt.orEmpty() }.copy(destination = next) }
+            write(entries.filterNot { it.destination == previous || it.destination == next } + moved)
+        }
+    }
 }

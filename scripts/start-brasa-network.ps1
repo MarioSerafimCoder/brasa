@@ -1,3 +1,5 @@
+param([switch]$Automatic)
+
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $StatePath = Join-Path $Root ".brasa-server.json"
@@ -55,6 +57,10 @@ function Get-LanAddress {
         $_.IPAddressToString -match '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)'
     }
     return @($addresses)[0].IPAddressToString
+}
+
+if ($Automatic -and (Get-RunningState)) {
+    return
 }
 
 if (Test-Path -LiteralPath $SettingsPath) {

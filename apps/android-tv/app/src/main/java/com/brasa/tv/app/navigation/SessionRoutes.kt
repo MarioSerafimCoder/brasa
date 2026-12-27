@@ -81,43 +81,37 @@ internal fun NavGraphBuilder.sessionRoutes(
     composable(Routes.Profiles) {
         val state by stateRef
         val savedSettings by container.settings.values.collectAsState(initial = com.brasa.tv.data.storage.AppSettings())
-        ProfileScreen(
-            state,
-            preferredProfileId = savedSettings.selectedProfileId,
-            onLoad = { if (!state.previewMode) vm.loadProfiles {} },
-            onSelect = { profile ->
-                if (profile.hasPin && profile.kind != "kids") {
-                    vm.prepareProfile(profile)
-                    nav.navigate(Routes.ProfilePin)
-                } else
-                    vm.chooseProfile(profile) {
-                        nav.navigate(Routes.Home) {
-                            popUpTo(Routes.Profiles) { inclusive = true }
-                            launchSingleTop = true
-                        }
-                    }
-            },
-            onExit = onExit,
-        )
-    }
-    composable(Routes.ProfilePin) {
-        val state by stateRef
-        ProfilePinScreen(
-            state,
-            onVerify = { pin ->
-                vm.verifyPin(pin) { valid ->
-                    if (valid)
-                        state.profile?.let { profile ->
-                            vm.chooseProfile(profile) {
-                                nav.navigate(Routes.Home) {
-                                    popUpTo(Routes.Profiles) { inclusive = true }
-                                    launchSingleTop = true
-                                }
-                            }
-                        }
-                }
-            },
-            onBack = { nav.popBackStack() },
-        )
+        var challenge by remember { mutableStateOf("") }
+        fun openHome() {
+            challenge = ""
+            nav.navigate(Routes.Home) {
+                popUpTo(Routes.Profiles) { inclusive = true }
+                launchSingleTop = true
+            }
+        }
+        if (challenge.isNotEmpty()) {
+            key(challenge) {
+                ProfilePinScreen(
+                    state,
+                    parental = challenge == "parental",
+                    onVerify = { vm.confirmProfile(challenge, it, { next ->
+                        if (next != "retry") challenge = next
+                    }, ::openHome) },
+                    onBack = { challenge = ""; vm.cancelProfileSelection() },
+                )
+            }
+        } else {
+            ProfileScreen(
+                state,
+                preferredProfileId = savedSettings.selectedProfileId,
+                onLoad = {
+                    if (!state.previewMode) vm.loadProfiles { profiles -> vm.resumeChildProfile(profiles, ::openHome) }
+                },
+                onSelect = { profile -> if (!state.operations.session.loading) vm.requestProfile(profile, { next ->
+                    if (next != "retry") challenge = next
+                }, ::openHome) },
+                onExit = onExit,
+            )
+        }
     }
 }

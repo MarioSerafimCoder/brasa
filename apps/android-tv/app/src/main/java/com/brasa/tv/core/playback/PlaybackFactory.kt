@@ -31,7 +31,7 @@ class PlaybackFactory(
 
     fun source(baseUrl: String, info: PlaybackInfo, cache: SimpleCache?, delayMs: Long = info.subtitleDelayMs): androidx.media3.exoplayer.source.MediaSource {
         val upstream = http.authenticatedMediaDataSource(baseUrl)
-        val dataSource = if (info.playbackMode == "hls") upstream else CacheDataSource.Factory()
+        val dataSource = if (cache == null || info.kids || info.playbackMode == "hls") upstream else CacheDataSource.Factory()
             .setCache(requireNotNull(cache) { "Cache progressivo indisponível." })
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
@@ -62,7 +62,7 @@ class PlaybackFactory(
 
     fun create(baseUrl: String, info: PlaybackInfo, cache: SimpleCache?, autoPlay: Boolean): ExoPlayer {
         val memory = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val buffer = PlaybackBufferPolicy.select(info.playbackMode, info.bitrate, info.height, memory.memoryClass, memory.isLowRamDevice)
+        val buffer = PlaybackBufferPolicy.select(info.playbackMode, info.bitrate, info.height, memory.memoryClass, memory.isLowRamDevice, info.prioritizeStability)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 buffer.minMs,
@@ -74,7 +74,9 @@ class PlaybackFactory(
             .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(buffer.backBufferMs, false)
             .build()
-        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        val renderers = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+            .forceEnableMediaCodecAsynchronousQueueing()
         return ExoPlayer.Builder(context, renderers)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .setHandleAudioBecomingNoisy(true)

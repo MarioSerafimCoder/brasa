@@ -30,6 +30,7 @@ internal fun PlayerControlsEffects(
     val timelineFocused by seek.focused
     val technicalInfoVisible by controls.technicalInfoVisible
     val ended by controls.ended
+    val creditsVisible by controls.creditsVisible
     var position by controls.position
     var duration by controls.duration
     var buffered by controls.buffered
@@ -46,11 +47,13 @@ internal fun PlayerControlsEffects(
         timelineFocused,
         technicalInfoVisible,
         ended,
+        creditsVisible,
     ) {
         if (
             controlsVisible &&
                 isPlaying &&
                 !ended &&
+                !creditsVisible &&
                 trackDialogType == null &&
                 !timelineFocused &&
                 !technicalInfoVisible
@@ -60,8 +63,9 @@ internal fun PlayerControlsEffects(
             runCatching { rootFocus.requestFocus() }
         }
     }
-    LaunchedEffect(controlsVisible) {
-        if (controlsVisible && !ended) {
+    LaunchedEffect(controlsVisible, ended, creditsVisible) {
+        if (!controlsVisible && !ended && !creditsVisible) runCatching { rootFocus.requestFocus() }
+        if (controlsVisible && !ended && !creditsVisible) {
             delay(80)
             runCatching { playFocus.requestFocus() }
         }

@@ -1,4 +1,4 @@
-import { collections as legacyCollections } from "../../data/collections.js";
+import { collections as legacyCollections } from "./web-catalog.js";
 import { isFavorite } from "../utils/favorites.js";
 import { withProgressState } from "../utils/progress.js";
 import { getActiveProfileRecord, isCompletedForActive, wasRecentlyWatchedForActive } from "./profile-service.js";
@@ -36,7 +36,7 @@ export function getSystemCollections() {
 }
 
 export async function loadCollections() {
-    const userCollections = await request(API_URL).catch(loadFallback);
+    const userCollections = getActiveProfileRecord()?.kind === "kids" ? [] : await request(API_URL).catch(loadFallback);
     return [...getSystemCollections(), ...(Array.isArray(userCollections) ? userCollections : [])];
 }
 

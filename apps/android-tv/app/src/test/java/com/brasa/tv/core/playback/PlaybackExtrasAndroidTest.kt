@@ -15,6 +15,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class PlaybackExtrasAndroidTest {
+    @Test fun autoplayDefaultsOnButPreservesExplicitProfileChoice() = runBlocking {
+        val store = AppSettingsStore(RuntimeEnvironment.getApplication())
+        store.saveProfile("autoplay-new")
+        assertTrue(store.values.first().autoplayNext)
+        store.saveAutoplayNext("autoplay-new", false)
+        assertFalse(store.values.first().autoplayNext)
+        store.saveProfile("autoplay-other")
+        assertTrue(store.values.first().autoplayNext)
+        store.saveProfile("autoplay-new")
+        assertFalse(store.values.first().autoplayNext)
+    }
     @Test fun nextEpisodeRequestHasHardByteLimitAndUsesPlaybackCacheKey() {
         val spec = nextEpisodeDataSpec("http://192.168.1.10:4173", "/api/tv/stream/episode:2", "revision-key")
         assertEquals(512L * 1024, spec.length)

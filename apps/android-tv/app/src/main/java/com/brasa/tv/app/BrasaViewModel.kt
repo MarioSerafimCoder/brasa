@@ -33,9 +33,12 @@ class BrasaViewModel(
     private val favoriteMutex = Mutex()
     private var homeJob: Job? = null
     private var catalogJob: Job? = null
+    private var detailsJob: Job? = null
+    private var rowJob: Job? = null
     private var pairingJob: Job? = null
     private var libraryScanJob: Job? = null
     private var searchJob: Job? = null
+    private var searchQuery = ""
     private var metadataPrefetchJob: Job? = null
     private var mediaPreloadJob: Job? = null
     private var playbackPreparationJob: Job? = null
@@ -92,35 +95,89 @@ class BrasaViewModel(
             onLoaded(profiles)
         }
 
-    fun prepareProfile(profile: Profile) {
-        operations.message(Session, "")
-        mutable.value = mutable.value.copy(profile = profile)
+    private var pendingProfile: Profile? = null
+    private var parentalPin = ""
+    private var profilePin = ""
+
+    fun requestProfile(profile: Profile, onChallenge: (String) -> Unit, onReady: () -> Unit) {
+        cancelProfileSelection()
+        pendingProfile = profile
+        authorizePendingProfile(onChallenge, onReady)
     }
 
-    fun chooseProfile(profile: Profile, onReady: () -> Unit) {
+    fun cancelProfileSelection() {
+        pendingProfile = null
+        parentalPin = ""
+        profilePin = ""
+    }
+
+    fun confirmProfile(challenge: String, value: String, onChallenge: (String) -> Unit, onReady: () -> Unit) {
+        if (challenge == "parental") parentalPin = value else profilePin = value
+        authorizePendingProfile(onChallenge, onReady)
+    }
+
+    fun resumeChildProfile(profiles: List<Profile>, onReady: () -> Unit) = launch(Session) {
+        val session = repository.profileSession()
+        if (!session.resume || mutable.value.profile != null) return@launch
+        val profile = profiles.find { it.id == session.activeProfileId && it.kind == "kids" } ?: return@launch
+        val result = repository.authorizeProfile(profile.id, "", "")
+        if (result.valid) activateProfile(result.profile ?: profile, onReady)
+    }
+
+    private fun authorizePendingProfile(onChallenge: (String) -> Unit, onReady: () -> Unit) = launch(Session) {
+        val profile = pendingProfile ?: return@launch
+        if (mutable.value.previewMode) {
+            activateProfile(profile, onReady)
+            return@launch
+        }
+        try {
+            val result = repository.authorizeProfile(profile.id, parentalPin, profilePin)
+            if (pendingProfile?.id != profile.id) return@launch
+            if (result.valid) activateProfile(result.profile ?: profile, onReady)
+            else onChallenge(result.challenge)
+        } catch (failure: com.brasa.tv.core.network.BrasaApiException) {
+            profilePin = ""
+            parentalPin = ""
+            operations.message(Session, failure.message.orEmpty())
+            onChallenge(if (failure.status == 429) "parental" else "retry")
+        }
+    }
+
+    private suspend fun activateProfile(profile: Profile, onReady: () -> Unit) {
+        cancelProfileSelection()
+        operations.reset()
         homeJob?.cancel()
         catalogJob?.cancel()
+        detailsJob?.cancel()
+        rowJob?.cancel()
         searchJob?.cancel()
-        operations.reset()
         cancelPreload()
         cancelPlaybackPreparation()
-        mutable.value =
-            mutable.value.copy(
-                profile = profile,
-                home = null,
-                catalog = null,
-                searchResults = emptyList(),
-                selected = null,
-                playbackItem = null,
-                playback = null,
-                selectedRow = null,
-                searching = false,
-                searchError = "",
-            )
+        playbackCoordinator.clear()
+        if (!mutable.value.previewMode) repository.selectProfile(profile.id)
+        mutable.value = mutable.value.copy(
+            profile = profile, requiresProfileSelection = false, home = null, catalog = null, searchResults = emptyList(),
+            selected = null, playbackItem = null, playback = null, selectedRow = null,
+            searching = false, nextSearchOffset = null, searchError = "",
+        )
         onReady()
-        viewModelScope.launch {
-            runCatching { repository.selectProfile(profile.id) }
-                .onFailure { if (mutable.value.profile?.id == profile.id) error(it, Session) }
+    }
+
+    fun openKidsGroup(item: CatalogItem, onReady: () -> Unit) = launch(Home) {
+        val profile = mutable.value.profile?.takeIf { it.kind == "kids" } ?: return@launch
+        val row = repository.kidsGroup(profile.id,item.id)
+        if (mutable.value.profile?.id == profile.id) {
+            selectRow(row)
+            onReady()
+        }
+    }
+
+    fun kidsSurprise(onReady: () -> Unit) = launch(Home) {
+        val profile = mutable.value.profile?.takeIf { it.kind == "kids" } ?: return@launch
+        val item = repository.kidsSurprise(profile.id)
+        if (mutable.value.profile?.id == profile.id) {
+            select(item)
+            onReady()
         }
     }
 
@@ -138,7 +195,7 @@ class BrasaViewModel(
         homeJob?.cancel()
         homeJob =
             launch(Home) {
-                if (mutable.value.home == null)
+                if (mutable.value.home == null && profile.kind != "kids")
                     repository.cachedHome(profile.id)?.let { cached ->
                         if (mutable.value.profile?.id == profile.id)
                             mutable.value = mutable.value.copy(home = cached, reconnecting = true)
@@ -241,11 +298,47 @@ class BrasaViewModel(
 
     fun select(item: CatalogItem) {
         if (mutable.value.selected?.mediaKey != item.mediaKey) cancelPreload()
+        detailsJob?.cancel()
         mutable.value = mutable.value.copy(selected = item)
+        val profile = mutable.value.profile ?: return
+        if (!item.summary || mutable.value.previewMode) return
+        detailsJob = launch(Catalog) {
+            val details = repository.details(profile.id, item.mediaKey)
+            if (mutable.value.profile?.id == profile.id && mutable.value.selected?.mediaKey == item.mediaKey)
+                mutable.value = mutable.value.copy(selected = details.copy(searchHint = item.searchHint))
+        }
     }
 
     fun selectRow(row: HomeRow) {
+        rowJob?.cancel()
         mutable.value = mutable.value.copy(selectedRow = row)
+    }
+
+    fun openHomeRow(row: HomeRow) {
+        selectRow(row)
+        if (!mutable.value.previewMode) loadHomeRow(row, 0)
+    }
+
+    fun loadMoreHomeRow() {
+        val row = mutable.value.selectedRow ?: return
+        val offset = row.nextOffset ?: return
+        if (rowJob?.isActive != true) loadHomeRow(row, offset)
+    }
+
+    private fun loadHomeRow(row: HomeRow, offset: Int) {
+        val profile = mutable.value.profile ?: return
+        rowJob = launch(Home) {
+            try {
+                val page = repository.homeRow(profile.id, row.id, offset)
+                val current = mutable.value.selectedRow
+                if (mutable.value.profile?.id == profile.id && current?.id == row.id) {
+                    val items = if (offset == 0) page.items else (current.items + page.items).distinctBy { it.mediaKey }
+                    mutable.value = mutable.value.copy(selectedRow = page.copy(items = items))
+                }
+            } catch (failure: com.brasa.tv.core.network.BrasaApiException) {
+                if (failure.status != 404) throw failure
+            }
+        }
     }
 
     fun refreshCacheUsage() =
@@ -260,37 +353,50 @@ class BrasaViewModel(
             operations.message(Cache, "Cache liberado com sucesso.")
         }
 
-    fun search(query: String) {
+    fun cancelSearch() {
         searchJob?.cancel()
+        mutable.value = mutable.value.copy(searching = false)
+    }
+
+    fun search(query: String) {
+        cancelSearch()
+        searchQuery = query.trim()
         if (mutable.value.previewMode) {
             mutable.value = mutable.value.copy(searchResults = PreviewCatalog.search(query))
             return
         }
-        mutable.value = mutable.value.copy(searching = query.isNotBlank(), searchError = "")
-        searchJob =
-            viewModelScope.launch {
-                delay(150)
-                val profile = mutable.value.profile ?: return@launch
-                runCatching { repository.search(profile.id, query) }
-                    .onSuccess {
-                        ensureActive()
-                        mutable.value =
-                            mutable.value.copy(
-                                searchResults = it,
-                                searching = false,
-                                searchError = "",
-                            )
-                    }
-                    .onFailure {
-                        ensureActive()
-                        if (it is CancellationException) throw it
-                        mutable.value =
-                            mutable.value.copy(
-                                searching = false,
-                                searchError = "Não foi possível buscar agora. Tente novamente.",
-                            )
-                    }
+        mutable.value = mutable.value.copy(searchResults = emptyList(), nextSearchOffset = null, searchError = "")
+        if (searchQuery.isNotBlank()) requestSearchPage(searchQuery, 0)
+    }
+
+    fun loadMoreSearch() {
+        val offset = mutable.value.nextSearchOffset ?: return
+        if (!mutable.value.searching) requestSearchPage(searchQuery, offset)
+    }
+
+    private fun requestSearchPage(query: String, offset: Int) {
+        val profile = mutable.value.profile ?: return
+        mutable.value = mutable.value.copy(searching = true, searchError = "")
+        searchJob = viewModelScope.launch {
+            if (offset == 0) delay(150)
+            try {
+                val page = repository.searchPage(profile.id, query, offset)
+                ensureActive()
+                val current = mutable.value
+                mutable.value = current.copy(
+                    searchResults = (current.searchResults + page.items).distinctBy { it.mediaKey },
+                    nextSearchOffset = page.nextOffset,
+                    searching = false,
+                )
+            } catch (failure: Exception) {
+                ensureActive()
+                if (failure is CancellationException) throw failure
+                mutable.value = mutable.value.copy(
+                    searching = false,
+                    searchError = "Não foi possível buscar agora. Tente novamente.",
+                )
             }
+        }
     }
 
     fun toggleFavorite() {
@@ -384,6 +490,7 @@ class BrasaViewModel(
         }
 
     fun loadPlayback(item: CatalogItem, fromBeginning: Boolean = false, onReady: () -> Unit) {
+        val requestStartedAt = android.os.SystemClock.elapsedRealtime()
         playbackRequestJob?.cancel()
         playbackRequestJob =
             launch(Playback) {
@@ -391,7 +498,7 @@ class BrasaViewModel(
                 mediaPreloadJob?.cancel()
                 cancelPlaybackPreparation(cancelRequest = false)
                 val requestGeneration = playbackGeneration
-                mutable.value = mutable.value.beginPlayback(item, fromBeginning)
+                mutable.value = mutable.value.beginPlayback(item, fromBeginning).copy(playbackRequestedAt = requestStartedAt)
                 if (mutable.value.previewMode) {
                     mutable.value = mutable.value.copy(playback = PreviewCatalog.playback(item))
                     onReady()
@@ -421,6 +528,7 @@ class BrasaViewModel(
                         mutable.value.profile?.id != profile.id
                 )
                     return@launch
+                android.util.Log.i("BRasaStartup", "Contrato ${item.mediaKey}: ${android.os.SystemClock.elapsedRealtime() - requestStartedAt}ms; modo=${playback.playbackMode}; estado=${playback.preparationStatus}")
                 mutable.value = mutable.value.copy(playback = playback)
                 onReady()
                 if (playback.preparationStatus !in setOf("ready", "failed"))
@@ -565,21 +673,28 @@ class BrasaViewModel(
         mediaPreloadJob?.cancel()
         playbackCoordinator.cancelPreload()
         val profile = mutable.value.profile ?: return
+        if (profile.kind == "kids") return
         preloadMediaKey = item.mediaKey
         mediaPreloadJob =
             viewModelScope.launch {
                 delay(650)
-                val info = repository.playback(profile.id, item.mediaKey, prepare = false)
-                if (preloadMediaKey != item.mediaKey) return@launch
-                val selected = mutable.value.selected ?: return@launch
-                if (selected.mediaKey != item.mediaKey && selected.type != "series") return@launch
-                if (
-                    info.preparationStatus == "ready" &&
-                        info.playbackUrl.isNotBlank() &&
-                        info.playbackMode != "hls"
-                )
-                    playbackCoordinator.preload(repository.serverBaseUrl(), info)
+                try {
+                    preloadDetails(profile, item)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    android.util.Log.d("BRasaPreload", "Pré-carregamento indisponível", failure)
+                }
             }
+    }
+
+    private suspend fun preloadDetails(profile: Profile, item: CatalogItem) {
+        val info = repository.playback(profile.id, item.mediaKey, prepare = false)
+        if (preloadMediaKey != item.mediaKey || mutable.value.profile?.id != profile.id) return
+        val selected = mutable.value.selected ?: return
+        if (selected.mediaKey != item.mediaKey && selected.type != "series") return
+        if (info.preparationStatus == "ready" && info.playbackUrl.isNotBlank() && info.playbackMode != "hls")
+            playbackCoordinator.preload(repository.serverBaseUrl(), info)
     }
 
     fun cancelPreload() {
@@ -605,16 +720,6 @@ class BrasaViewModel(
         val profile = mutable.value.profile ?: return
         repository.enqueueProgress(profile.id, mediaKey, progress)
     }
-
-    fun verifyPin(pin: String, onResult: (Boolean) -> Unit) =
-        launch(Session) {
-            val profile = mutable.value.profile ?: return@launch
-            val valid =
-                if (mutable.value.previewMode) pin == "1234"
-                else repository.verifyPin(profile.id, pin)
-            operations.message(Session, if (valid) "" else "PIN incorreto. Tente novamente.")
-            onResult(valid)
-        }
 
     fun forget(onDone: () -> Unit) =
         launch(Session) {
@@ -660,6 +765,15 @@ class BrasaViewModel(
 
     private fun error(value: Throwable, domain: OperationDomain) {
         if (value is CancellationException) throw value
+        if (value is com.brasa.tv.core.network.BrasaApiException && value.status == 403 &&
+            (value.code == "PROFILE_SESSION_REQUIRED" || (mutable.value.profile?.kind == "kids" && value.code != "PARENTAL_LIMIT")) && !mutable.value.previewMode) {
+            mutable.value = mutable.value.copy(
+                requiresProfileSelection = true, home = null, catalog = null, selected = null,
+                playback = null, playbackItem = null, selectedRow = null, searchResults = emptyList(),
+            )
+            operations.message(Session, value.message)
+            return
+        }
         if (
             value !is java.io.IOException ||
                 (value is com.brasa.tv.core.network.BrasaApiException &&

@@ -1,4 +1,4 @@
-﻿import { getSeries, getSeriesById } from "../../data/series.js";
+﻿import { getSeries, getSeriesById } from "../services/web-catalog.js";
 import { applyPreferences } from "../utils/preferences.js";
 import { filterContentByProfile, initializeProfiles } from "../utils/profiles.js";
 import { escapeAttribute, escapeHtml } from "../utils/html.js";

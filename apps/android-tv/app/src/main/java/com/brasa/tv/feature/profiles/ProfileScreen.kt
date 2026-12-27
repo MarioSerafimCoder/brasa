@@ -2,6 +2,9 @@ package com.brasa.tv.feature.profiles
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import com.brasa.tv.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -119,7 +122,12 @@ private fun ProfileAvatar(profile: Profile, onClick: () -> Unit, modifier: Modif
             Box(
                 Modifier.size(112.dp).shadow(if (focused) 11.dp else 2.dp, CircleShape, spotColor = accent).background(Brush.linearGradient(listOf(accent, if (profile.kind == "kids") Color(0xFF654DFF) else BrasaRed)), CircleShape).border(if (focused) 3.dp else 1.dp, if (focused) BrasaFocus else BrasaBorder, CircleShape),
                 contentAlignment = Alignment.Center,
-            ) { Text(profile.initials.ifBlank { profile.name.take(1).uppercase() }, color = Color.White, fontSize = BrasaType.page, fontWeight = FontWeight.Black) }
+            ) {
+                val avatarId = profile.avatar?.takeIf { it.type == "illustrated" }?.value?.toIntOrNull()
+                val drawable = avatarId?.let { kidsAvatarDrawables.getOrNull(it - 1) } ?: 0
+                if (drawable != 0) Image(painterResource(drawable), null, Modifier.size(104.dp))
+                else Text(profile.initials.ifBlank { profile.name.take(1).uppercase() }, color = Color.White, fontSize = BrasaType.page, fontWeight = FontWeight.Black)
+            }
             if (profile.hasPin) Text("PIN", modifier = Modifier.align(Alignment.BottomEnd).offset((-2).dp, (-2).dp).background(Color.Black, RoundedCornerShape(8.dp)).border(1.dp, Color.White.copy(alpha = .65f), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 4.dp), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         }
         Spacer(Modifier.height(BrasaSpacing.x2))
@@ -127,3 +135,12 @@ private fun ProfileAvatar(profile: Profile, onClick: () -> Unit, modifier: Modif
         if (profile.kind == "kids") Text("KIDS", color = accent, fontSize = BrasaType.metadata, fontWeight = FontWeight.ExtraBold)
     }
 }
+
+private val kidsAvatarDrawables = intArrayOf(
+    R.drawable.kids_avatar_01, R.drawable.kids_avatar_02, R.drawable.kids_avatar_03, R.drawable.kids_avatar_04,
+    R.drawable.kids_avatar_05, R.drawable.kids_avatar_06, R.drawable.kids_avatar_07, R.drawable.kids_avatar_08,
+    R.drawable.kids_avatar_09, R.drawable.kids_avatar_10, R.drawable.kids_avatar_11, R.drawable.kids_avatar_12,
+    R.drawable.kids_avatar_13, R.drawable.kids_avatar_14, R.drawable.kids_avatar_15, R.drawable.kids_avatar_16,
+    R.drawable.kids_avatar_17, R.drawable.kids_avatar_18, R.drawable.kids_avatar_19, R.drawable.kids_avatar_20,
+    R.drawable.kids_avatar_21, R.drawable.kids_avatar_22, R.drawable.kids_avatar_23, R.drawable.kids_avatar_24,
+)

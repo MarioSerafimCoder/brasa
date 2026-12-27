@@ -49,7 +49,7 @@ O watcher inicia antes da sincronização inicial. Eventos recebidos durante uma
 
 ### Recuperação automática de metadados
 
-No início de cada sincronização, o BRasa verifica OMDb, TMDb e OpenSubtitles uma única vez. Filmes que ainda estiverem sem identificação, descrição, pôster, backdrop ou legenda entram numa fila local de recuperação. As novas tentativas ocorrem automaticamente após 5 minutos, 30 minutos e 6 horas; também há uma revisão diária e reprocessamento imediato quando um serviço volta a responder.
+No início de cada sincronização, o BRasa verifica OMDb, TMDb e OpenSubtitles. Filmes e séries com metadados incompletos entram na fila de recuperação, que também acompanha legendas de filmes. As novas tentativas ocorrem automaticamente após 5 minutos, 30 minutos e 6 horas. Há uma revisão diária e reprocessamento dos itens pendentes quando um provedor volta a responder. A busca de séries usa o título da pasta e o título encontrado nos arquivos de episódios. A coleta prioriza o conteúdo em português e aproveita os metadados já salvos quando os provedores estão fora do ar.
 
 O estado dessa fila e a saúde dos serviços aparecem no resumo da API do painel administrativo. Os arquivos de estado ficam em `data/metadata-retry.json` e `data/provider-health.json`, são ignorados pelo Git e nunca armazenam chaves de API.
 

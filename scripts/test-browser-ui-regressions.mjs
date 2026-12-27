@@ -38,9 +38,9 @@ assert.match(seriesPage, /moveBetweenSeasons/);
 assert.match(seriesHtml, /id="seriesHeader"/);
 assert.match(seriesHtml, /id="seriesDetail" class="series-detail" hidden/);
 assert.match(profiles, /let selecting=false/);
-assert.match(profiles, /requestExitPin\(active,next\)/);
-assert.match(profiles, /Abrir o perfil \$\{nextProfile\?\.name\|\|"adulto"\}/);
-assert.match(profiles, /autocomplete="new-password"/);
+assert.match(profiles, /result\.challenge === "parental"/);
+assert.match(profiles, /setActiveProfile\(button\.dataset\.profileId, credentials\)/);
+assert.match(profiles, /location\.reload\(\)/);
 
 const fastCollection = collections.find((collection) => collection.id === "fast-furious");
 const rockyCollection = collections.find((collection) => collection.id === "rocky");

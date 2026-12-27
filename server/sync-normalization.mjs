@@ -9,12 +9,13 @@ export function parseMovieFileName(fileName) {
   const year = yearMatch?.[1] || "";
 
   const clean = baseName
+    .replace(/\b(?:8[._ ]1|7[._ ]1|5[._ ]1|2[._ ]0)\b/g, " ")
     .replace(/[._]+/g, " ")
     .replace(/\[(?:19|20)\d{2}\]|\((?:19|20)\d{2}\)|(?:19|20)\d{2}/g, " ")
     .replace(/^\s*(?:comando\s*to|torrentdosfilmes\s*se)\s*[-–—]\s*/i, " ")
     .replace(/\s+audio\s+encoder\s+by\s+.*$/i, " ")
     .replace(
-      /\b(4k|uhd|2160p|1080p|720p|480p|bluray|blu-ray|brrip|bdrip|webrip|web-rip|web-dl|webdl|remux|x264|x265|h264|h265|hevc|av1|dv|dolby\s*vision|hdr10\+?|hdr10plus|hdr|sdr|dublado|dub|legendado|dual|multi|audio|aac|ac3|eac3|ddp?\+?|atmos|truehd|dts(?:-hd)?|5[._ ]1|7[._ ]1|2[._ ]0|6ch|10bit|3d|hsbs|extended|fullscreen|repack|imax|full\s*hd|fullhd|hdtc|mp4|mkv|avi|mov|webm|torrent|xbrfilmestorrent|seroes|zoiudo)\b/gi,
+      /\b(4k|uhd|2160p|1080p|720p|480p|bluray|blu-ray|brrip|bdrip|rip|webrip|web[- ]rip|web[- ]dl|webdl|remux|x264|x265|h264|h265|hevc|av1|dv|dolby\s*vision|hdr10\+?|hdr10plus|hdr|sdr|dublado|dub|legendado|dual|multi|audio|aac|ac3|eac3|ddp?\+?|atmos|truehd|dts(?:-hd)?|5[._ ]1|7[._ ]1|2[._ ]0|6ch|10bit|3d|hsbs|extended|fullscreen|repack|imax|full\s*hd|fullhd|hdtc|mp4|mkv|avi|mov|webm|torrent|xbrfilmestorrent|seroes|zoiudo)\b/gi,
       " ",
     )
     .replace(
@@ -22,7 +23,7 @@ export function parseMovieFileName(fileName) {
       " ",
     )
     .replace(/\[[^\]]*]|\([^)]*\)/g, " ")
-    .replace(/\s+-\s+$/g, " ")
+    .replace(/[-–—\s]+$/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 

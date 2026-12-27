@@ -71,6 +71,7 @@ fun CollectionsScreen(
     onSeries: () -> Unit,
     onSearch: () -> Unit,
     onProfiles: () -> Unit,
+    onSettings: () -> Unit = {},
     onMyList: () -> Unit = {},
     onRefresh: () -> Unit,
 ) {
@@ -106,6 +107,7 @@ fun CollectionsScreen(
             onMyList = onMyList,
             onSearch = onSearch,
             onProfiles = onProfiles,
+            onSettings = onSettings,
             profileInitials = state.profile?.initials.orEmpty(),
         )
         Spacer(Modifier.height(22.dp))

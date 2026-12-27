@@ -3,6 +3,8 @@
 package com.brasa.tv.feature.player
 
 import android.app.Activity
+import android.content.ContextWrapper
+import androidx.activity.ComponentActivity
 import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.runtime.Composable
@@ -42,7 +44,9 @@ internal fun rememberPlayerSession(
         state.player.value = null
         state.error.value = ""
         try {
+            val acquireStartedAt = android.os.SystemClock.elapsedRealtime()
             state.player.value = coordinator.acquire(baseUrl, info)
+            android.util.Log.i("BRasaStartup", "Player ${info.mediaKey}: ${android.os.SystemClock.elapsedRealtime() - acquireStartedAt}ms")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -59,7 +63,11 @@ internal fun PlayerLifecycleEffect(
     cancelRecovery: () -> Unit,
     foregroundChanged: (Boolean) -> Unit,
 ) {
-    val owner = LocalLifecycleOwner.current
+    // A navigation entry stays STARTED while its entrance animation runs. Only
+    // the Activity lifecycle describes whether playback is in the background.
+    val context = LocalContext.current
+    val owner = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+        .filterIsInstance<ComponentActivity>().firstOrNull() ?: LocalLifecycleOwner.current
     val latestSave by androidx.compose.runtime.rememberUpdatedState(save)
     val latestCancel by androidx.compose.runtime.rememberUpdatedState(cancelRecovery)
     val latestForeground by androidx.compose.runtime.rememberUpdatedState(foregroundChanged)
@@ -86,6 +94,7 @@ internal fun PlayerSessionEffect(
     player: ExoPlayer,
     coordinator: PlaybackCoordinator,
     listener: Player.Listener,
+    controls: PlayerControlsState,
     onDisposePlayer: () -> Boolean,
 ) {
     val context = LocalContext.current
@@ -95,6 +104,9 @@ internal fun PlayerSessionEffect(
         val session = MediaSession.Builder(context, player).build()
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         player.addListener(listener)
+        // Lifecycle/audio focus may change before this listener is attached.
+        controls.playRequested.value = player.playWhenReady
+        controls.isPlaying.value = player.isPlaying
         onDispose {
             val completed = latestDispose()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

@@ -1,6 +1,7 @@
 const ACTIVE_KEY = "brasa:active-profile", MIGRATION_KEY = "brasa:migration:profile-state-v2", PENDING_KEY = "brasa:pending-profile-writes";
 const BACKOFF = [500, 1500, 5000], HISTORY_LIMIT = 500, FAVORITES_LIMIT = 5000;
 const PREFERENCE_KEYS = new Set(["skipIntro", "skipCredits", "subtitleLanguage", "subtitleSize", "subtitleFont", "subtitleColor", "subtitleBackground", "subtitleOpacity", "subtitleOutline", "subtitlePosition", "subtitleSync", "audioLanguage", "maxVolume", "normalizeVolume", "preferSurround"]);
+let selectedProfileId = "";
 let profiles = [], states = new Map(), readyPromise = null, pendingWrites = [], profileWriteQueues = new Map();
 let syncStatus = { pendingWrites: 0, failedWrites: 0, syncing: false, lastSavedAt: "", lastError: "" };
 
@@ -14,10 +15,19 @@ export function legacyProgressId(key) { return /^brasa:movie-progress:([^:]+)$/.
 export function normalizeLegacyFavorites(value) { if (Array.isArray(value)) return uniqueStrings(value); if (value && typeof value === "object") return uniqueStrings(Object.entries(value).filter(([, enabled]) => enabled).map(([id]) => id)); return []; }
 export function initializeProfileService() { if (!readyPromise) readyPromise = boot(); return readyPromise; }
 export function listProfiles() { return profiles.map((profile) => ({ ...profile })); }
-export function getActiveProfileRecord() { const id = localStorage.getItem(ACTIVE_KEY); return profiles.find((profile) => profile.id === id) || null; }
+export function getActiveProfileRecord() { return profiles.find((profile) => profile.id === selectedProfileId) || null; }
 export function getCachedProfileState(id = getActiveProfileRecord()?.id) { return normalizeProfileState(states.get(id)); }
 export function getProfileSyncStatus() { return { ...syncStatus }; }
-export async function switchActiveProfile(id) { const profile = profiles.find((item) => item.id === id); if (!profile) throw new Error("Perfil inválido."); await loadState(id); localStorage.setItem(ACTIVE_KEY, id); document.dispatchEvent(new CustomEvent("brasa:profile-change", { detail: { profile } })); return profile; }
+export async function switchActiveProfile(id, credentials = {}) {
+    const next = await api("/api/web/profile-session", { method: "POST", body: { profileId: id, ...credentials }, raw: true });
+    if (!next.valid) return next;
+    selectedProfileId = next.profile.id;
+    profiles = profiles.map(profile => profile.id === id ? next.profile : profile);
+    states.clear();
+    await loadState(id);
+    localStorage.setItem(ACTIVE_KEY, id);
+    return next;
+}
 export async function createProfile(input) { const profile = await api("/api/profiles", { method: "POST", body: { ...input, id: createProfileId(input.name) } }); profiles.push(profile); states.set(profile.id, normalizeProfileState()); return profile; }
 export async function updateProfile(id, input) { const profile = await api(`/api/profiles/${id}`, { method: "PUT", body: input }); profiles = profiles.map((item) => item.id === id ? profile : item); return profile; }
 export async function removeProfile(id) { await api(`/api/profiles/${id}`, { method: "DELETE" }); profiles = profiles.filter((item) => item.id !== id); states.delete(id); }
@@ -36,7 +46,28 @@ export function saveProfilePreferences(values) { const profile = activeOrNeutral
 export async function persistWholeState(id, state = getCachedProfileState(id)) { const normalized = normalizeProfileState(state); const saved = normalizeProfileState(await api(`/api/profiles/${id}/state`, { method: "PATCH", body: normalized })); states.set(id, saved); return saved; }
 export async function flushPendingProfileWrites() { const ids = [...new Set(pendingWrites.map((item) => item.profileId))]; await Promise.all(ids.map(processProfileQueue)); return getProfileSyncStatus(); }
 
-async function boot() { loadPending(); try { profiles = await api("/api/profiles"); for (const profile of profiles) await loadState(profile.id); await migrateLegacy(); } catch (error) { profiles = fallbackProfiles(); for (const profile of profiles) states.set(profile.id, loadFallback(profile.id)); setSyncStatus({ lastError: error.message }); } await flushPendingProfileWrites(); return listProfiles(); }
+async function boot() {
+    loadPending();
+    try {
+        const [list, session] = await Promise.all([api("/api/profiles"), api("/api/web/profile-session", { raw: true })]);
+        profiles = list;
+        let active = session.profile;
+        if (!active && session.resume && session.activeProfileId) {
+            active = (await api("/api/web/profile-session", { method: "POST", body: { profileId: session.activeProfileId }, raw: true })).profile;
+            if (active) location.reload();
+        }
+        selectedProfileId = active?.id || "";
+        if (active) {
+            await loadState(active.id);
+            if (active.id === "mario") await migrateLegacy();
+        }
+    } catch (error) {
+        selectedProfileId = "";
+        setSyncStatus({ lastError: error.message });
+    }
+    if (selectedProfileId) await processProfileQueue(selectedProfileId);
+    return listProfiles();
+}
 async function loadState(id) { if (states.has(id)) return states.get(id); const state = normalizeProfileState(await api(`/api/profiles/${id}/state`)); states.set(id, state); return state; }
 async function migrateLegacy() { if (localStorage.getItem(MIGRATION_KEY)) return; const state = getCachedProfileState("mario"), summary = { migratedFavorites: 0, migratedProgress: 0, skippedInvalid: 0, completedAt: "" }; try { let favorites = JSON.parse(localStorage.getItem("brasa:favorites") || "{}"); const values = Array.isArray(favorites) ? favorites : favorites && typeof favorites === "object" ? Object.entries(favorites).filter(([, value]) => value).map(([id]) => id) : []; const validFavorites = uniqueStrings(values); summary.migratedFavorites = validFavorites.filter((id) => !state.favorites.includes(id)).length; const progress = { ...state.progress }; for (let index = 0; index < localStorage.length; index++) { const key = localStorage.key(index), match = /^brasa:movie-progress:([^:]+)$/.exec(key || ""); if (!match) continue; try { const old = JSON.parse(localStorage.getItem(key) || "null"), duration = Number(old?.duration), currentTime = Number(old?.currentTime || 0); if (!old || !Number.isFinite(duration) || duration <= 0 || currentTime < 0) { summary.skippedInvalid++; continue; } progress[`movie:${match[1]}`] = { mediaType: "movie", mediaId: match[1], currentTime, duration, percentage: Math.min(100, Math.round(currentTime / duration * 100)), completed: false, updatedAt: validDateString(old.updatedAt) || new Date().toISOString() }; summary.migratedProgress++; } catch { summary.skippedInvalid++; } } let preferences = {}; try { preferences = profilePreferenceValues(JSON.parse(localStorage.getItem("brasa:preferences") || "{}")); } catch { summary.skippedInvalid++; } const next = normalizeProfileState({ ...state, favorites: [...new Set([...state.favorites, ...validFavorites])], progress, preferences: { ...state.preferences, ...preferences } }); await persistWholeState("mario", next); summary.completedAt = new Date().toISOString(); localStorage.setItem(MIGRATION_KEY, JSON.stringify(summary)); } catch (error) { setSyncStatus({ lastError: error.message }); } }
 function commitLocal(id, state, event) { const normalized = normalizeProfileState({ ...state, updatedAt: new Date().toISOString() }); states.set(id, normalized); localStorage.setItem(`brasa:profile-cache:${id}`, JSON.stringify(normalized)); document.dispatchEvent(new CustomEvent(event, { detail: { profileId: id } })); }
@@ -53,4 +84,4 @@ function profilePreferenceValues(input) { const value = input && typeof input ==
 function uniqueStrings(value) { return Array.isArray(value) ? [...new Set(value.filter((item) => typeof item === "string" && item.length <= 160))] : []; }
 function validDateString(value) { return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : ""; }
 const delay = (value) => new Promise((resolve) => setTimeout(resolve, value));
-async function api(url, options = {}) { const headers = { "X-BRasa-Request": "1", ...(options.body ? { "Content-Type": "application/json" } : {}) }; const response = await fetch(url, { method: options.method || "GET", headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) }); const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data.message || "Não foi possível acessar os perfis."); return data.profile ?? data.profiles ?? data.state ?? data; }
+async function api(url, options = {}) { const headers = { "X-BRasa-Request": "1", ...(options.body ? { "Content-Type": "application/json" } : {}) }; const response = await fetch(url, { method: options.method || "GET", headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) }); const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data.message || "Não foi possível acessar os perfis."); return options.raw ? data : data.profile ?? data.profiles ?? data.state ?? data; }

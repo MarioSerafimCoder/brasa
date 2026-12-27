@@ -1,3 +1,4 @@
+import { kidsGroups } from "../services/web-catalog.js";
 import { render, renderMany } from "../utils/renderer.js";
 import { installPageTransitions, navigateTo } from "../utils/navigation.js";
 import { filterContentByProfile, getActiveProfile, isKidsProfile } from "../utils/profiles.js";
@@ -7,8 +8,8 @@ import { escapeAttribute, escapeHtml } from "../utils/html.js";
 import { getFavoriteMovies, toggleFavorite, withFavoriteState } from "../utils/favorites.js";
 import { getContinueWatching as getProgressContinueWatching, withProgressState } from "../utils/progress.js";
 import { movieImageUrl, seriesImageUrl, tmdbImageFallbackAttributes } from "../utils/tmdb-images.js";
-import { getRecentlyAddedMovies, getMovies, getAvailableMovies } from "../../data/movies.js";
-import { getRecentlyAddedSeries } from "../../data/series.js";
+import { getRecentlyAddedMovies, getMovies, getAvailableMovies } from "../services/web-catalog.js";
+import { getRecentlyAddedSeries } from "../services/web-catalog.js";
 
 let isBound = false;
 let heroSliderTimer = null;
@@ -35,19 +36,62 @@ function renderKidsHome() {
     const continueWatching = getProgressContinueWatching(movies);
     const favorites = getFavoriteMovies(movies);
     const recentSeries = filterContentByProfile(getRecentlyAddedSeries(12));
-    const surprise = movies[Math.floor(Math.random() * Math.max(1, movies.length))];
-    render("#hero", `<section class="hero kids-home-hero"><div class="hero__content"><p class="profile-selector__eyebrow">Perfil da Laura</p><h1 class="hero__title">Qual aventura vamos viver hoje?</h1><p class="hero__description">Filmes e séries escolhidos para uma experiência divertida e segura.</p>${surprise ? `<button class="button button--primary kids-surprise" type="button" data-kids-surprise="${escapeAttribute(surprise.id)}"><i data-lucide="sparkles"></i>Surpreenda-me</button>` : ""}</div></section>`);
+    const active = getActiveProfile(), little = active?.kidsPolicy?.variant === "little";
+    const featured = movies.find(movie => movie.poster) || recentSeries[0];
+    const categories = kidsGroups.filter(group => group.kind === "category");
+    const characters = kidsGroups.filter(group => group.kind === "character");
+    const groupMarkup = (title, items) => items.length ? `<section class="kids-discovery"><h2>${title}</h2><div class="kids-items">${items.map(group => `<a href="#kids-${escapeAttribute(group.id)}" data-kids-group="${escapeAttribute(group.id)}">${group.image ? `<img src="/${escapeAttribute(group.image)}" alt="">` : ""}<span>${escapeAttribute(group.name)}</span></a>`).join("")}</div></section>` : "";
+    render("#hero", `<section class="hero kids-home-hero"><div class="hero__content">
+        <h1 class="hero__title">Oi, ${escapeAttribute(active?.name || "Kids")}!</h1>
+        ${featured ? `<p class="hero__description">${escapeAttribute(featured.title)}</p>` : ""}
+        ${movies.length ? '<button class="button button--primary kids-surprise" type="button" data-kids-surprise>Surpreenda-me</button>' : ""}
+        ${!featured ? '<p class="hero__description">Novas aventuras aparecem aqui quando um responsável libera títulos.</p>' : ""}
+    </div></section>`);
     renderMany("#content", [
-        Carousel({ title: "Continuar", movies: continueWatching, variant: "wide" }),
-        Carousel({ title: "Favoritos", movies: favorites, id: "favorites", variant: "poster" }),
-        Carousel({ title: "Escolha uma aventura", movies, variant: "poster" }),
-        RecentSeriesSection(recentSeries)
-    ]);
+        groupMarkup("Personagens e universos", characters),
+        ...(continueWatching.length ? [Carousel({ title: "Continuar a diversão", movies: continueWatching, variant: "wide" })] : []),
+        ...(favorites.length ? [Carousel({ title: "Meus favoritos", movies: favorites, id: "favorites", variant: "poster" })] : []),
+        groupMarkup("Categorias", categories),
+        ...(movies.length ? [Carousel({ title: "Filmes", movies: little ? movies.slice(0, 8) : movies, variant: "poster" })] : []),
+        ...(recentSeries.length ? [RecentSeriesSection(recentSeries)] : [])
+    ].filter(Boolean));
+    const openGroup = group => {
+        if (!group) return;
+        const films = group.items.filter(item => item.type === "movie");
+        const shows = group.items.filter(item => item.type === "series");
+        renderMany("#content", [
+            `<section class="kids-discovery"><button type="button" data-kids-back>Voltar</button><h2>${escapeAttribute(group.name)}</h2></section>`,
+            ...(films.length ? [Carousel({ title: "Filmes", movies: films, variant: "poster" })] : []),
+            ...(shows.length ? [RecentSeriesSection(shows)] : [])
+        ]);
+        const back = document.querySelector("[data-kids-back]");
+        back.onclick = () => {
+            history.replaceState(null, "", location.pathname);
+            renderKidsHome();
+            bindKidsSurprise();
+            document.querySelector(`[data-kids-group="${group.id}"]`)?.focus();
+        };
+        back.focus();
+    };
+    for (const link of document.querySelectorAll("[data-kids-group]")) link.addEventListener("click", event => {
+        event.preventDefault();
+        openGroup(kidsGroups.find(value => value.id === link.dataset.kidsGroup));
+    });
+    if (location.hash.startsWith("#kids-")) openGroup(kidsGroups.find(group => `#kids-${group.id}` === location.hash));
     window.lucide?.createIcons?.();
 }
 
 function bindKidsSurprise() {
-    document.querySelector("[data-kids-surprise]")?.addEventListener("click", (event) => navigateTo(`pages/movie.html?id=${event.currentTarget.dataset.kidsSurprise}`));
+    document.querySelector("[data-kids-surprise]")?.addEventListener("click", () => {
+        const key = `brasa:surprise:${getActiveProfile()?.id || ""}`;
+        const original = getAvailableMovies();
+        const pool = original.filter(item => String(item.id) !== sessionStorage.getItem(key));
+        const choices = pool.length ? pool : original;
+        const selected = choices[Math.floor(Math.random() * choices.length)];
+        if (!selected) return;
+        sessionStorage.setItem(key, String(selected.id));
+        navigateTo(`pages/movie.html?id=${encodeURIComponent(selected.id)}`);
+    });
 }
 
 function renderHero() {
@@ -130,7 +174,7 @@ function renderCarousels() {
         render("#content", `
             <section class="profile-library-empty">
                 <h2>${isKidsProfile(profile) ? "Ainda não há conteúdo infantil" : "Biblioteca vazia"}</h2>
-                <p>${isKidsProfile(profile) ? "Adicione filmes ou séries na área kids para que a Laura possa assistir." : "Adicione vídeos à biblioteca para começar."}</p>
+                <p>${isKidsProfile(profile) ? "Adicione filmes ou séries na área kids para que o perfil infantil possa assistir." : "Adicione vídeos à biblioteca para começar."}</p>
             </section>
         `);
         return;
@@ -152,7 +196,7 @@ function ProfileEmptyHero() {
     return `
         <section class="hero profile-empty-hero">
             <div class="hero__content">
-                <p class="profile-selector__eyebrow">${isKids ? "Perfil da Laura" : "BRasa"}</p>
+                <p class="profile-selector__eyebrow">${isKids ? "Perfil infantil" : "BRasa"}</p>
                 <h1 class="hero__title">${isKids ? "Nenhum conteúdo infantil disponível" : "Sua biblioteca está pronta para começar"}</h1>
                 <p class="hero__description">${isKids ? "Conteúdos marcados como kids aparecerão aqui." : "Adicione filmes ou séries locais para ver seus destaques aqui."}</p>
             </div>

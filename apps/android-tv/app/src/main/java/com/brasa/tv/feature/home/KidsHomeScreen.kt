@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,7 +28,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -41,6 +39,7 @@ import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import com.brasa.tv.app.BrasaUiState
 import com.brasa.tv.core.model.CatalogItem
+import com.brasa.tv.core.model.playableItem
 import com.brasa.tv.core.model.HomeRow
 import com.brasa.tv.designsystem.BrasaButton
 import com.brasa.tv.designsystem.BrasaButtonStyle
@@ -69,16 +68,22 @@ fun KidsHomeScreen(
     onCollections: () -> Unit,
     onProfiles: () -> Unit,
     onSeeMore: (HomeRow) -> Unit,
+    onSurprise: () -> Unit,
 ) {
     val home = state.home ?: return
-    val heroes = remember(home, state.profile?.id) {
-        home.rows.flatMap(HomeRow::items)
-            .filter { it.backdrop.isNotBlank() || it.poster.isNotBlank() }
-            .distinctBy { it.mediaKey.ifBlank { it.id } }
-            .shuffled()
+    val variant = state.profile?.kidsPolicy?.variant ?: "explorer"
+    val little = variant == "little"
+    val teen = variant == "teen"
+    val accent = when (variant) {
+        "teen" -> KidsBlue
+        "preteen" -> Color(0xFFBCA9FF)
+        else -> KidsYellow
     }
-    var heroIndex by remember(home, state.profile?.id) { mutableIntStateOf(0) }
-    val hero = heroes.getOrNull(heroIndex % heroes.size.coerceAtLeast(1))
+    val heroCandidates = home.rows.filter { it.type !in listOf("character", "category") }.flatMap(HomeRow::items)
+        .distinctBy { it.mediaKey }.sortedBy { it.backdrop.isBlank() && it.poster.isBlank() }
+    var heroKey by rememberSaveable(state.profile?.id) { mutableStateOf("") }
+    val hero = heroCandidates.firstOrNull { it.mediaKey == heroKey } ?: heroCandidates.firstOrNull()
+    LaunchedEffect(hero?.mediaKey) { heroKey = hero?.mediaKey.orEmpty() }
     val firstFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val focusMemory = rememberCatalogFocus("kids-home:${state.profile?.id}")
@@ -89,14 +94,8 @@ fun KidsHomeScreen(
         val row = home.rows.indexOfFirst { key == "row:${it.id}" || key.startsWith("${it.id}:") }
         listState.scrollToItem(if (row < 0) 0 else row + 1)
     }
-    LaunchedEffect(heroes, state.profile?.id) {
-        if (heroes.size > 1) while (true) {
-            delay(12_000)
-            heroIndex = (heroIndex + 1) % heroes.size
-        }
-    }
-    LaunchedEffect(state.profile?.id, heroes.isNotEmpty()) {
-        if (initialFocusSet || heroes.isEmpty() || focusMemory.selectedKey.isNotBlank()) return@LaunchedEffect
+    LaunchedEffect(state.profile?.id, hero?.mediaKey) {
+        if (initialFocusSet || hero == null || focusMemory.selectedKey.isNotBlank()) return@LaunchedEffect
         listState.scrollToItem(0)
         delay(80)
         runCatching { firstFocus.requestFocus() }
@@ -106,7 +105,7 @@ fun KidsHomeScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(
-            Brush.radialGradient(listOf(Color(0xFF17386A), KidsBackground, KidsBackground), radius = 1250f),
+            if (teen) Color(0xFF101827) else KidsBackground,
         ),
         state = listState,
         contentPadding = PaddingValues(bottom = 54.dp),
@@ -116,40 +115,46 @@ fun KidsHomeScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     BrasaLogo()
                     Spacer(Modifier.width(24.dp))
-                    Text("Oi, ${state.profile?.name ?: "Laura"}! ✨", color = KidsYellow, fontSize = 25.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("Oi, ${state.profile?.name.orEmpty()}!", color = accent, fontSize = 25.sp, fontWeight = FontWeight.ExtraBold)
                     Spacer(Modifier.weight(1f))
-                    BrasaButton("Filmes", onMovies, style = BrasaButtonStyle.Ghost)
-                    BrasaButton("Séries", onSeries, style = BrasaButtonStyle.Ghost)
-                    BrasaButton("Coleções", onCollections, style = BrasaButtonStyle.Ghost)
-                    BrasaButton("Buscar", onSearch, style = BrasaButtonStyle.Ghost, leadingIcon = BrasaIcon.Search)
-                    BrasaButton(state.profile?.initials.orEmpty().ifBlank { "L" }, onProfiles, style = BrasaButtonStyle.Secondary)
+                    if (state.home?.rows?.any { it.type == "movies" && it.items.isNotEmpty() } == true)
+                        BrasaButton("Filmes", onMovies, style = BrasaButtonStyle.Ghost)
+                    if (state.home?.rows?.any { it.type == "series" && it.items.isNotEmpty() } == true)
+                        BrasaButton("Séries", onSeries, style = BrasaButtonStyle.Ghost)
+                    if (!little) {
+                        BrasaButton("Coleções", onCollections, style = BrasaButtonStyle.Ghost)
+                        BrasaButton("Buscar", onSearch, style = BrasaButtonStyle.Ghost, leadingIcon = BrasaIcon.Search)
+                    }
+                    BrasaButton("Perfis", onProfiles, style = BrasaButtonStyle.Secondary)
                 }
                 Spacer(Modifier.height(16.dp))
-                Box(
-                    Modifier.fillMaxWidth().height(330.dp).background(
+                val message = state.operations.home.message
+                if (message.isNotBlank()) Text(message, color = accent, fontSize = 16.sp)
+                if (hero == null) {
+                    Text("Novas aventuras aparecem aqui quando um responsável libera títulos.", color = Color.White, fontSize = 22.sp)
+                } else Box(
+                    Modifier.fillMaxWidth().height(if (little) 354.dp else 310.dp).background(
                         Brush.linearGradient(listOf(KidsPurple.copy(alpha = .72f), KidsBlue.copy(alpha = .34f), Color.Transparent)),
                         androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
                     ),
                 ) {
-                    if (hero != null) {
+                    if (hero.backdrop.isNotBlank() || hero.poster.isNotBlank()) {
                         AsyncImage(
                             model = hero.backdrop.ifBlank { hero.poster },
                             contentDescription = hero.title,
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Crop,
                         )
-                        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(KidsBackground.copy(alpha = .98f), KidsBackground.copy(alpha = .72f), Color.Transparent))))
-                        Column(Modifier.align(Alignment.CenterStart).padding(34.dp).width(520.dp)) {
-                            Text("UMA AVENTURA PARA VOCÊ", color = KidsYellow, fontSize = 14.sp, fontWeight = FontWeight.Black)
-                            Spacer(Modifier.height(7.dp))
-                            Text(hero.title, color = Color.White, fontSize = 43.sp, lineHeight = 47.sp, fontWeight = FontWeight.Black, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(12.dp))
-                            Text(hero.overview, color = Color.White.copy(alpha = .86f), fontSize = 17.sp, lineHeight = 23.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(18.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                BrasaButton("Assistir", { focusMemory.select("hero-play"); onPlay(hero) }, focusMemory.modifier("hero-play").focusRequester(firstFocus), style = BrasaButtonStyle.Primary, leadingIcon = BrasaIcon.Play)
-                                BrasaButton("Ver detalhes", { focusMemory.select("hero-details"); onItem(hero) }, modifier = focusMemory.modifier("hero-details"))
-                            }
+                    }
+                    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(KidsBackground.copy(alpha = .98f), KidsBackground.copy(alpha = .72f), Color.Transparent))))
+                    Column(Modifier.align(Alignment.CenterStart).padding(34.dp).width(520.dp)) {
+                        Text(hero.title, color = Color.White, fontSize = 43.sp, lineHeight = 47.sp, fontWeight = FontWeight.Black, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(12.dp))
+                        if (!little) Text(hero.overview, color = Color.White.copy(alpha = .86f), fontSize = 17.sp, lineHeight = 23.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(18.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            BrasaButton("Assistir", { focusMemory.select("hero-play"); onPlay(hero) }, focusMemory.modifier("hero-play").focusRequester(firstFocus), style = BrasaButtonStyle.Primary, leadingIcon = BrasaIcon.Play)
+                            BrasaButton("Surpreenda-me", { focusMemory.select("hero-details"); onSurprise() }, modifier = focusMemory.modifier("hero-details"))
                         }
                     }
                 }
@@ -160,7 +165,7 @@ fun KidsHomeScreen(
                 SectionHeading(
                     kidsTitle(row.title),
                     Modifier.padding(start = BrasaSpacing.safe, end = BrasaSpacing.safe, top = 18.dp, bottom = 8.dp),
-                    action = "Ver tudo  ›",
+                    action = if (row.type in listOf("character", "category")) null else "Ver tudo  ›",
                     onAction = { focusMemory.select("row:${row.id}"); onSeeMore(row) },
                     actionModifier = focusMemory.modifier("row:${row.id}"),
                 )
@@ -171,9 +176,9 @@ fun KidsHomeScreen(
                     contentPadding = PaddingValues(horizontal = BrasaSpacing.safe, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
-                    items(row.items, key = { it.mediaKey.ifBlank { it.id } }) { item ->
+                    items(if (little) row.items.take(8) else row.items, key = { it.mediaKey.ifBlank { it.id } }) { item ->
                         val key = "${row.id}:${item.mediaKey.ifBlank { item.id }}"
-                        MediaCard(item, { focusMemory.select(key); onItem(item) }, modifier = focusMemory.modifier(key), format = MediaCardFormat.Landscape, onFocused = { onPrefetch(item) })
+                        MediaCard(item, { focusMemory.select(key); if (row.type == "new-episodes") onPlay(item.playableItem()) else onItem(item) }, modifier = focusMemory.modifier(key), format = MediaCardFormat.Landscape, onFocused = { if (item.type != "kids-group") onPrefetch(item) })
                     }
                 }
                 Spacer(Modifier.height(20.dp))

@@ -43,12 +43,24 @@ class PlaybackCoordinator(
         }
     }
 
+    private suspend fun playbackCache(info: PlaybackInfo): androidx.media3.datasource.cache.SimpleCache? {
+        if (info.kids || info.playbackMode == "hls") return null
+        return try {
+            cache.getOrCreate()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w(TAG, "Cache indisponível. Usando reprodução pela rede.", failure)
+            null
+        }
+    }
+
     suspend fun preload(baseUrl: String, info: PlaybackInfo) {
         if (!foreground) return
         // A late focus/prefetch callback must never replace the movie being watched.
         if (current?.preloading == false) return
         val requestGeneration = ++generation
-        val simpleCache = if (info.playbackMode == "hls") null else cache.getOrCreate()
+        val simpleCache = playbackCache(info)
         withContext(Dispatchers.Main.immediate) {
             if (requestGeneration != generation) return@withContext
             if (!foreground) return@withContext
@@ -69,7 +81,7 @@ class PlaybackCoordinator(
     suspend fun acquire(baseUrl: String, info: PlaybackInfo): ExoPlayer {
         cancelNextPreparation()
         val requestGeneration = ++generation
-        val simpleCache = if (info.playbackMode == "hls") null else cache.getOrCreate()
+        val simpleCache = playbackCache(info)
         return withContext(Dispatchers.Main.immediate) {
             check(requestGeneration == generation) { "Preparação de mídia substituída." }
             val factory = PlaybackFactory(appContext, http)
@@ -107,7 +119,7 @@ class PlaybackCoordinator(
 
     suspend fun setSubtitleDelay(player: ExoPlayer, info: PlaybackInfo, delayMs: Long) {
         val holder = current?.takeIf { it.player === player } ?: return
-        val simpleCache = if (info.playbackMode == "hls") null else cache.getOrCreate()
+        val simpleCache = playbackCache(info)
         withContext(Dispatchers.Main.immediate) {
             if (current !== holder) return@withContext
             val position = player.currentPosition

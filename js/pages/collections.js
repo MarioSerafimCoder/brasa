@@ -1,4 +1,4 @@
-import { getMovies } from "../../data/movies.js?v=collections-20260719a";
+import { getMovies } from "../services/web-catalog.js";
 import { applyPreferences } from "../utils/preferences.js";
 import { filterContentByProfile, getActiveProfile, initializeProfiles } from "../utils/profiles.js";
 import { escapeAttribute, escapeHtml } from "../utils/html.js";

@@ -74,6 +74,7 @@ fun HomeScreen(
     onSettings: () -> Unit,
     onSeeMore: (HomeRow) -> Unit,
     onRefresh: () -> Unit,
+    onSurprise: () -> Unit = {},
 ) {
     val home = state.home
     if (home == null) {
@@ -86,7 +87,7 @@ fun HomeScreen(
         return
     }
     if (state.profile?.kind == "kids") {
-        KidsHomeScreen(state, onItem, onPlay, onPrefetch, onSearch, onMovies, onSeries, onCollections, onProfiles, onSeeMore)
+        KidsHomeScreen(state, onItem, onPlay, onPrefetch, onSearch, onMovies, onSeries, onCollections, onProfiles, onSeeMore, onSurprise)
         return
     }
     val heroCandidates = remember(home, state.profile?.id) {
@@ -96,15 +97,16 @@ fun HomeScreen(
             .sortedWith(compareBy<CatalogItem> { item -> home.rows.indexOfFirst { row -> item in row.items } }.thenByDescending { it.addedAt })
     }
     val hero = heroCandidates.firstOrNull()
+    val newEpisode = home.rows.firstOrNull { it.type == "new-episodes" }?.items?.firstOrNull()
     val heroFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val focusMemory = rememberCatalogFocus("home:${state.profile?.id}")
     var initialFocusSet by rememberSaveable(state.profile?.id) { mutableStateOf(false) }
-    val restorationKeys = listOf("hero-play", "hero-details") + home.rows.flatMap { row -> listOf("row:${row.id}") + row.items.map { "${row.id}:${it.mediaKey.ifBlank { it.id }}" } }
+    val restorationKeys = listOf("hero-play", "hero-details") + listOfNotNull(newEpisode?.let { "new-episode" }) + home.rows.flatMap { row -> listOf("row:${row.id}") + row.items.map { "${row.id}:${it.mediaKey.ifBlank { it.id }}" } }
     focusMemory.RestoreItems(restorationKeys) { index ->
         val key = restorationKeys[index]
         val row = home.rows.indexOfFirst { key == "row:${it.id}" || key.startsWith("${it.id}:") }
-        listState.scrollToItem(if (row < 0) 0 else row + 1)
+        listState.scrollToItem(if (key == "new-episode") 1 else if (row < 0) 0 else row + if (newEpisode == null) 1 else 2)
     }
     LaunchedEffect(state.profile?.id, heroCandidates.isNotEmpty()) {
         if (initialFocusSet || focusMemory.selectedKey.isNotBlank()) return@LaunchedEffect
@@ -197,6 +199,17 @@ fun HomeScreen(
                 }
             }
         }
+        if (newEpisode != null) {
+            item(key = "new-episode") {
+                BrasaButton(
+                    "Novo episódio: " + newEpisode.title,
+                    { focusMemory.select("new-episode"); onPlay(newEpisode.playableItem()) },
+                    focusMemory.modifier("new-episode").padding(horizontal = BrasaSpacing.safe, vertical = 8.dp),
+                    style = BrasaButtonStyle.Ghost,
+                    leadingIcon = BrasaIcon.Play,
+                )
+            }
+        }
         items(home.rows, key = { it.id }) { row ->
             if (row.items.isNotEmpty()) {
                 val posters = row.id.contains("all", ignoreCase = true) || row.title.contains("Todos", ignoreCase = true)
@@ -216,7 +229,7 @@ fun HomeScreen(
                 ) {
                     items(row.items, key = { it.mediaKey.ifBlank { it.id } }) { item ->
                         val key = "${row.id}:${item.mediaKey.ifBlank { item.id }}"
-                        MediaCard(item, { focusMemory.select(key); if (row.type == "continue") onPlay(item.playableItem()) else onItem(item) }, modifier = focusMemory.modifier(key), format = if (posters) MediaCardFormat.Poster else MediaCardFormat.Landscape, onFocused = { onPrefetch(item.playableItem()) })
+                        MediaCard(item, { focusMemory.select(key); if (row.type in setOf("continue", "new-episodes")) onPlay(item.playableItem()) else onItem(item) }, modifier = focusMemory.modifier(key), format = if (posters) MediaCardFormat.Poster else MediaCardFormat.Landscape, onFocused = { onPrefetch(item.playableItem()) })
                     }
                 }
                 Spacer(Modifier.height(26.dp))

@@ -20,9 +20,9 @@ export function classifyNetworkResult({ profile, averageMbps = 0, latencyMs = 0,
     const lossPercent = samples > 0 ? failures / samples * 100 : failures > 0 ? 100 : 0;
     const ratio = averageMbps / required;
     if (lossPercent > 5 || latencyMs > 120 || ratio < .75) return { level: "unstable", conclusion: "Rede congestionada", recommendedMaxMbps: Math.max(8, Math.floor(averageMbps * .7)) };
-    if (profile !== "1080p" && ratio < 1.15) return { level: "limited", conclusion: "Rede adequada somente para 1080p", recommendedMaxMbps: Math.max(10, Math.floor(averageMbps * .75)) };
-    const level = latencyMs <= 20 && ratio >= 1.5 && lossPercent === 0 ? "excellent" : "good";
-    return { level, conclusion: "Rede adequada", recommendedMaxMbps: Math.max(required, Math.floor(averageMbps * .8)) };
+    if (ratio < .9) return { level: "limited", conclusion: "A conexão não sustentou todo o perfil testado", recommendedMaxMbps: Math.max(1, Math.floor(averageMbps * .75)) };
+    const level = latencyMs <= 20 && ratio >= .97 && lossPercent === 0 ? "excellent" : "good";
+    return { level, conclusion: "A conexão sustentou o perfil testado; velocidades maiores não foram medidas", recommendedMaxMbps: Math.max(1, Math.floor(Math.min(required, averageMbps) * .8)) };
 }
 
 export function createNetworkDiagnostics({ now = () => Date.now(), randomId = () => crypto.randomBytes(18).toString("base64url"), setTimer = setInterval, clearTimer = clearInterval } = {}) {
@@ -49,14 +49,29 @@ export function createNetworkDiagnostics({ now = () => Date.now(), randomId = ()
             session.finishedAt = now(); session.response = null;
             if (!response.writableEnded && !response.destroyed) response.end();
         };
+        let pendingBytes = 0, waitingForDrain = false, stalled = false;
+        const flush = () => {
+            if (waitingForDrain || session.state !== "running") return;
+            while (pendingBytes > 0 && !response.destroyed) {
+                const size = Math.min(pendingBytes, chunk.length);
+                const writable = response.write(size === chunk.length ? chunk : chunk.subarray(0, size));
+                session.bytesSent += size; pendingBytes -= size;
+                if (!writable) {
+                    waitingForDrain = true;
+                    response.once("drain", () => { waitingForDrain = false; flush(); });
+                    break;
+                }
+            }
+            if (pendingBytes === 0) stalled = false;
+        };
         session.timer = setTimer(() => {
             if (now() - session.startedAt >= session.durationSeconds * 1000) return finish();
-            let remaining = bytesPerTick;
-            while (remaining > 0 && !response.destroyed) {
-                const size = Math.min(remaining, chunk.length), writable = response.write(size === chunk.length ? chunk : chunk.subarray(0, size));
-                session.bytesSent += size; remaining -= size;
-                if (!writable) { session.interruptions++; break; }
-            }
+            // Windows timers can fire later than 50 ms. Pace by elapsed time so
+            // scheduler granularity does not look like a slow network.
+            const due = Math.floor((now() - session.startedAt) * session.bitrateMbps * 1_000_000 / 8 / 1000);
+            pendingBytes = Math.min(Math.max(0, due - session.bytesSent), bytesPerTick * 40);
+            if (pendingBytes > bytesPerTick * 20 && !stalled) { session.interruptions++; stalled = true; }
+            flush();
         }, 50);
         request.once?.("aborted", () => finish("cancelled"));
         response.once?.("close", () => { if (session.state === "running") finish("cancelled"); });

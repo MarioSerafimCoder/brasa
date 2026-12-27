@@ -19,6 +19,14 @@ import java.net.SocketException
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class PlaybackErrorPolicyTest {
+    @Test fun playerTimeoutUsesBoundedRecoveryInsteadOfImmediateFailure() {
+        assertEquals(PlaybackErrorAction.RETRY, PlaybackErrorPolicy.decide(
+            PlaybackException("timeout", null, PlaybackException.ERROR_CODE_TIMEOUT), false).action)
+        val recovery = PlaybackRecovery()
+        var attempts = 0
+        while (recovery.beginRetry() && attempts < 100) attempts++
+        assertTrue(attempts in 1..5)
+    }
     private val spec = DataSpec.Builder().setUri("http://localhost/video").build()
     private fun http(status: Int) = HttpDataSource.InvalidResponseCodeException(status, "test", null, mapOf("Retry-After" to listOf("8")), spec, byteArrayOf())
     @Test fun authenticationAndMissingOriginalAreNotRetried() {

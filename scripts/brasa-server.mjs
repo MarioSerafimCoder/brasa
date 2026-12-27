@@ -1,7 +1,12 @@
+import { createKidsUsage } from "../server/kids-usage.mjs";
+import { createParentalAdmin } from "../server/parental-admin.mjs";
+import { createWebProfileScope } from "../server/web-profile-scope.mjs";
+import { createProfileSessions } from "../server/profile-sessions.mjs";
+import { authorizeMedia, filterAuthorizedState } from "../server/content-authorization.mjs";
 import { createTvCatalogService } from "../server/tv-catalog-service.mjs";
 import { createCollectionsController } from "../server/collections-controller.mjs";
 import { createProfileController } from "../server/profile-controller.mjs";
-import { defaultUserState, emptyProfileState, publicProfile, publicProfiles, validateProfile, validateProfileState, validateProgress, validateHistory, isValidProfileId, isValidMediaId, isValidMediaKey, hashPin, verifyPinHash, requiresAdminProfileSession } from "../server/profile-contract.mjs";
+import { defaultUserState, emptyProfileState, publicProfile, publicProfiles, validateProfile, validateProfileState, validateProgress, validateHistory, isValidProfileId, isValidMediaId, isValidMediaKey, hashPin, verifyPinHash, normalizeKidsPolicy, requiresAdminProfileSession } from "../server/profile-contract.mjs";
 import { createStaticFiles } from "../server/static-files.mjs";
 import { contentTypes } from "../server/content-types.mjs";
 import http from "node:http";
@@ -11,11 +16,13 @@ import fs from "node:fs/promises";
 import { createReadStream, rmSync } from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import { getMediaToolsStatus } from "../server/media-tools.mjs";
 import { createMediaStateStore } from "../server/media-state.mjs";
 import { createMediaQueue } from "../server/media-queue.mjs";
+import { mergeMovieAliases, movieIdentityForProfile } from "../server/tv-movie-identity.mjs";
+import { isCurrentProbe, isPlayableProbe, isProbeStillValid, TV_PREPARATION_REVISION } from "../server/media-compatibility.mjs";
 import { createHlsSessionManager } from "../server/hls-session.mjs";
 import { createPlaybackDiagnostics, validatePlaybackBatch } from "../server/playback-diagnostics.mjs";
 import { createMediaCache } from "../server/media-cache.mjs";
@@ -32,7 +39,7 @@ import { validateLocalWriteRequest } from "../server/local-security.mjs";
 import { normalizeProfileState } from "../server/profile-state.mjs";
 import { createAdminAuthService } from "../server/admin-auth.mjs";
 import { createAdminLogService } from "../server/admin-log.mjs";
-import { createPlaybackMarkerStore } from "../server/playback-markers.mjs";
+import { createPlaybackMarkerStore, sameFingerprint } from "../server/playback-markers.mjs";
 import { createAdminServices } from "../server/admin-services.mjs";
 import { createAdminController } from "../server/admin-controller.mjs";
 import { createMetadataRetryStore } from "../server/metadata-retry-store.mjs";
@@ -65,7 +72,7 @@ await loadEnvFile();
 const networkConfigStore = createNetworkConfigStore(rootDir);
 const startupNetworkSettings = await networkConfigStore.load();
 const host = resolveServerHost(process.env.BRASA_HOST, startupNetworkSettings);
-const { serveStatic, serveMediaFile, createEtag } = createStaticFiles({ rootDir, startupNetworkSettings, sendJson });
+const { serveStatic, serveMediaFile, createEtag } = createStaticFiles({ rootDir, startupNetworkSettings, sendJson, authorizeStatic });
 const preferredPort = Number(process.env.BRASA_PORT || 4173);
 let activePort = preferredPort;
 const stateFile = path.join(rootDir, ".brasa-server.json");
@@ -87,11 +94,13 @@ const userStateStore = createUserStateStore({ file: userStateFile, backupFile: u
         return { ...parsed, states: Object.fromEntries(parsed.profiles.map(profile => [profile.id, validateProfileState(parsed.states[profile.id] || {})])) };
     },
 });
-const { handleProfilesApi, adminListProfiles, adminCreateProfile, adminUpdateProfile, adminRemoveProfile, adminClearProfile } = createProfileController({ readUserState, queueUserStateWrite, readJsonBody, sendJson });
+const { handleProfilesApi, adminListProfiles, adminCreateProfile, adminUpdateProfile, adminRemoveProfile, adminClearProfile } = createProfileController({ readUserState, queueUserStateWrite, readJsonBody, sendJson, filterState: (profile, state) => webScope.stateFor(profile, state), authorizeMedia: allowedMedia });
 const serializeProfileMutation = handler => (...args) => userStateStore.run(() => handler(...args));
+const profileSessions = createProfileSessions({ readUserState, queueUserStateWrite, transaction: task => userStateStore.run(task) });
 const mediaStore = createMediaStateStore(rootDir);
 const tvLibraryCache = createTvLibraryCache(rootDir);
-const { tvProfiles, tvCatalog, tvHome, tvSearch, canTvAccess, tvMovie, tvSeries, tvEpisode } = createTvCatalogService({ readUserState, tvLibraryCache });
+const { tvProfiles, tvCatalog, tvHome, tvHomeRow, tvDetails, tvSearch, tvKidsGroup, canTvAccess, tvMovie, tvSeries, tvEpisode } = createTvCatalogService({ readUserState, tvLibraryCache, profileAccess: profileSessions.allowed });
+const webScope = createWebProfileScope({ profiles: profileSessions, readUserState, tvLibraryCache });
 const metadataRetryStore = createMetadataRetryStore(rootDir);
 const mediaQueue = createMediaQueue({ rootDir, store: mediaStore, getTools: () => getMediaToolsStatus(rootDir), resolveMedia });
 const hlsSessions = createHlsSessionManager({ rootDir, store: mediaStore, getTools: () => getMediaToolsStatus(rootDir) });
@@ -103,6 +112,9 @@ const libraryHealth = createLibraryHealth({ rootDir, store: libraryHealthStore, 
 const deviceStore = createDeviceStore(rootDir);
 const pairingService = createPairingService({ deviceStore, getSettings: () => networkConfigStore.load() });
 const deviceAuth = createDeviceAuth(deviceStore);
+const kidsUsage = createKidsUsage({ readUserState, queueUserStateWrite, transaction: task => userStateStore.run(task) });
+const parentalAdmin = createParentalAdmin({ readUserState, queueUserStateWrite, transaction: task => userStateStore.run(task),
+    tvLibraryCache, profileSessions, deviceStore, usage: kidsUsage });
 const androidTvUpdateService=createAndroidTvUpdateService({updatesRoot:androidTvUpdatesRoot,deviceStore,serveFile:serveMediaFile});
 const networkDiagnostics = createNetworkDiagnostics();
 const playbackHistory = createPlaybackDiagnostics({ rootDir });
@@ -116,14 +128,19 @@ const tvPlaybackDiagnostics = {
         const batch = validatePlaybackBatch(input);
         const state = await readUserState(), profile = state.profiles.find(profile => profile.id === profileId);
         const media = await getTvMediaItem(batch.mediaKey);
-        if (!profile || !media || !canTvAccess(media, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
+        if (!profile || !media || !(await allowedMedia(batch.mediaKey, profile))) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
         const sessionId = batch.events.findLast(event => event.hlsSessionId)?.hlsSessionId;
         const session = sessionId ? await hlsSessions.diagnostics(sessionId) : null;
-        return playbackHistory.append(device.id, profileId, media.title || media.name || batch.mediaKey, batch, session?.mediaKey === batch.mediaKey ? session : null);
+        const result = await playbackHistory.append(device.id, profileId, media.title || media.name || batch.mediaKey, batch, session?.mediaKey === batch.mediaKey ? session : null);
+        if (profile.kind === "kids") {
+            await kidsUsage.check(profileId, device.id, batch.mediaKey, batch.events.some(event => event.kind === "first_frame" || event.kind === "sample"));
+            await kidsUsage.record(profileId, device.id, batch);
+        }
+        return result;
     },
 };
 const networkInspector = createWindowsNetworkInspector();
-const deviceController = createDeviceController({ pairing: pairingService, auth: deviceAuth, settingsStore: networkConfigStore, deviceStore, networkInfo: getPrivateNetworkAddresses, networkDiagnostics, networkInspector, getPort: () => activePort, tvServices: { thumbnail: tvThumbnail, playbackDiagnostics: tvPlaybackDiagnostics, profiles: tvProfiles, catalog: tvCatalog, home: tvHome, search: tvSearch, playback: tvPlayback, progress: tvProgress, saveProgress: serializeProfileMutation(tvSaveProgress), saveFavorite: serializeProfileMutation(tvSaveFavorite), saveSignal: serializeProfileMutation(tvSaveSignal), savePreferences: serializeProfileMutation(tvSavePreferences), resetPersonalization: serializeProfileMutation(tvResetPersonalization), verifyPin: tvVerifyPin, stream: tvStream, hls: tvHls, scan: () => libraryScan.request("tv"), scanStatus: () => libraryScan.status() },updateService:androidTvUpdateService, readBody: readJsonBody, send: sendJson });
+const deviceController = createDeviceController({ pairing: pairingService, auth: deviceAuth, profileSessions, settingsStore: networkConfigStore, deviceStore, networkInfo: getPrivateNetworkAddresses, networkDiagnostics, networkInspector, getPort: () => activePort, tvServices: { thumbnail: tvThumbnail, art: tvArt, checkUsage: kidsUsage.check, playbackDiagnostics: tvPlaybackDiagnostics, profiles: tvProfiles, catalog: tvCatalog, home: tvHome, homeRow: tvHomeRow, details: tvDetails, search: tvSearch, kidsGroup: tvKidsGroup, surprise: tvKidsSurprise, saveIntro: tvSaveIntro, playback: tvPlayback, progress: tvProgress, saveProgress: serializeProfileMutation(tvSaveProgress), saveFavorite: serializeProfileMutation(tvSaveFavorite), saveSignal: serializeProfileMutation(tvSaveSignal), savePreferences: serializeProfileMutation(tvSavePreferences), resetPersonalization: serializeProfileMutation(tvResetPersonalization), stream: tvStream, hls: tvHls, scan: () => libraryScan.request("tv"), scanStatus: () => libraryScan.status() },updateService:androidTvUpdateService, readBody: readJsonBody, send: sendJson });
 
 let isSyncing = false;
 let syncStatus = {
@@ -140,7 +157,7 @@ const adminLogs = createAdminLogService(rootDir);
 const getAdminTools=(options={})=>getMediaToolsStatus(rootDir,options);
 const markerStore = createPlaybackMarkerStore(rootDir);
 const adminServices = createAdminServices({ rootDir, markerStore, mediaStore, mediaQueue, libraryHealth, libraryHealthStore, syncHistoryStore, syncCoordinator, getTools: getAdminTools, profileAdapter: { list: adminListProfiles, create: serializeProfileMutation(adminCreateProfile), update: serializeProfileMutation(adminUpdateProfile), remove: serializeProfileMutation(adminRemoveProfile), clear: serializeProfileMutation(adminClearProfile), relocate: adminRelocate }, collectionAdapter: { list: readUserCollections, create: adminCreateCollection, update: adminUpdateCollection, remove: adminRemoveCollection }, watcherStatus: () => ({ enabled: process.env.BRASA_WATCH_LIBRARY !== "0", active: Boolean(libraryWatcher), observedFiles: libraryWatcher?.getStates?.().length || 0 }) });
-const handleAdminApi = createAdminController({ auth: adminAuth, logs: adminLogs, services: adminServices, readBody: readJsonBody, send: sendJson, syncCoordinator, libraryHealth, mediaQueue, mediaStore, deviceAdmin: deviceController.admin, getPort: () => activePort, getHost: () => host });
+const handleAdminApi = createAdminController({ auth: adminAuth, logs: adminLogs, services: adminServices, parental: parentalAdmin, readBody: readJsonBody, send: sendJson, syncCoordinator, libraryHealth, mediaQueue, mediaStore, deviceAdmin: deviceController.admin, getPort: () => activePort, getHost: () => host });
 
 const server = http.createServer(async (request, response) => {
     try {
@@ -154,6 +171,35 @@ const server = http.createServer(async (request, response) => {
             return;
         }
 
+        if (url.pathname === "/api/web/profile-session") {
+            const browser = webScope.device(request, response);
+            if (!browser) throw new ForbiddenError("Sessão local necessária.");
+            if (request.method === "GET") return sendJson(response, 200, { ...await profileSessions.status(browser), profile: publicWebProfile(await webScope.active(request)) });
+            if (request.method === "POST") {
+                const selection = await profileSessions.select(browser, await readJsonBody(request));
+                if (selection.valid && selection.profile.kind === "kids" && /(?:^|;\s*)brasa_admin_session=/.test(request.headers.cookie || "")) {
+                    response.setHeader("Set-Cookie", adminAuth.logout(request).cookie);
+                }
+                return sendJson(response, 200, selection);
+            }
+        }
+        if (url.pathname === "/api/web/kids/playback" && request.method === "POST") {
+            const browser = webScope.device(request), profile = await webScope.active(request);
+            if (!browser || profile?.kind !== "kids") throw new ForbiddenError("Sessão Kids necessária.");
+            const batch = validatePlaybackBatch(await readJsonBody(request));
+            if (!(await allowedMedia(batch.mediaKey, profile, true))) throw new ForbiddenError("Conteúdo indisponível.");
+            await kidsUsage.record(profile.id, browser.id, batch);
+            await kidsUsage.check(profile.id, browser.id, batch.mediaKey, batch.events.some(event => event.kind === "first_frame"));
+            return sendJson(response, 200, { ok: true });
+        }
+        if (url.pathname === "/api/web/catalog" && request.method === "GET") {
+            response.setHeader("Cache-Control", "private, no-store");
+            return sendJson(response, 200, await webScope.catalog(request));
+        }
+
+        if (/^\/api\/(?:media(?:-tools)?(?:\/|$)|library(?:\/|$)|collections(?:\/|$)|sync(?:\/|$)|admin\/setup$)/.test(url.pathname)) {
+            if ((await webScope.active(request))?.kind === "kids") throw new ForbiddenError("Configuração disponível para os responsáveis.");
+        }
         if (url.pathname === "/api/admin/status" || url.pathname.startsWith("/api/admin/")) {
             await handleAdminApi(request, response, url);
             return;
@@ -187,6 +233,12 @@ const server = http.createServer(async (request, response) => {
 
         if (url.pathname === "/api/profiles" || url.pathname.startsWith("/api/profiles/")) {
             if (requiresAdminProfileSession(request, url)) adminAuth.requireSession(request, { csrf: true });
+            const browser = webScope.device(request);
+            const id = url.pathname.split("/")[3];
+            const requiresAdmin = requiresAdminProfileSession(request, url);
+            if (id && !requiresAdmin && browser) {
+                await profileSessions.requireProfile(browser, id);
+            }
             await queueProfileRequest(() => handleProfilesApi(request, response, url));
             return;
         }
@@ -211,6 +263,9 @@ const server = http.createServer(async (request, response) => {
             return;
         }
 
+        if (url.pathname === "/" || url.pathname === "/index.html" || /^\/pages\/[^/]+\.html$/.test(url.pathname)) {
+            webScope.device(request, response);
+        }
         await serveStatic(url.pathname, request, response);
     } catch (error) {
         const expected = error instanceof AppError;
@@ -222,8 +277,15 @@ server.keepAliveTimeout = 30_000;
 server.headersTimeout = 35_000;
 
 listen(preferredPort);
-mediaCache.cleanup().catch((error) => console.log(`BRasa: não foi possível limpar o cache de mídia (${error.message}).`));
-mediaQueue.restore().catch((error) => console.log(`BRasa: não foi possível restaurar a fila (${error.message}).`));
+const mediaQueueRestored = mediaCache.cleanup()
+    .catch((error) => console.log(`BRasa: não foi possível limpar o cache de mídia (${error.message}).`))
+    .then(() => mediaQueue.restore())
+    .catch((error) => console.log(`BRasa: não foi possível restaurar a fila (${error.message}).`));
+
+const scanMedia = () => scheduleAutomaticMediaAnalysis()
+    .catch(error => console.warn("BRasa: análise automática indisponível (" + error.message + ")."));
+setImmediate(scanMedia);
+setInterval(scanMedia, 60_000).unref();
 
 async function loadEnvFile() {
     const envPath = path.join(rootDir, ".env");
@@ -411,32 +473,96 @@ async function firstExistingLibraryPath(candidates) {
     return "";
 }
 
+function episodeSeasonKey(record) {
+    const season = record?.episode.seasonNumber;
+    return Number.isInteger(season) ? `season:${record.series.id}:${season}` : "";
+}
+
+async function tvSaveIntro(profileId, mediaKey, input) {
+    const state = await readUserState();
+    const profile = state.profiles.find((candidate) => candidate.id === profileId);
+    const library = await tvLibraryCache.load();
+    const record = library.episodeById.get(mediaKey.slice("episode:".length));
+    if (!profile || profile.kind !== "adult" || !record || !canTvAccess(record.series, profile) || !canTvAccess(record.episode, profile)) {
+        throw new ForbiddenError("Somente um perfil adulto autorizado pode editar a abertura.");
+    }
+    const source = await resolveMedia(mediaKey);
+    const stat = source?.originalPath
+        ? await fs.stat(resolvePathInsideLibrary(rootDir, source.originalPath).path).catch(() => null) : null;
+    const { probe } = await mediaStore.get(mediaKey) || {};
+    if (!stat?.isFile() || !sameFingerprint(probe?.fingerprint, { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) })) {
+        throw new ValidationError("Analise o episódio antes de salvar a abertura.");
+    }
+    if (input?.playbackRevision !== `${stat.size}-${Math.round(stat.mtimeMs)}`) {
+        throw new ValidationError("O arquivo mudou. Abra o episódio novamente.");
+    }
+    const seasonKey = input?.applyToSeason === true ? episodeSeasonKey(record) : "";
+    const markers = await markerStore.saveIntro(mediaKey, { kind: "intro", startMs: input.startMs, endMs: input.endMs }, probe, seasonKey);
+    return { markers, appliedToSeason: Boolean(seasonKey) };
+}
+
+function publicWebProfile(profile) { return profile ? publicProfile(profile) : null; }
+
+async function authorizeStatic(relative, request, response) {
+    const local = isLoopbackAddress(request.socket?.remoteAddress);
+    const browser = local && webScope.device(request);
+    const sensitive = relative.startsWith("data/") && !["data/genres.js", "data/collection.js"].includes(relative);
+    const protectedArt = relative.startsWith("assets/episode-thumbnails/") || relative.startsWith("assets/subtitles/");
+    if (!local && (sensitive || relative.startsWith("assets/episode-thumbnails/"))) return false;
+    if (sensitive && !relative.startsWith("data/prepared-media/")) return false;
+    const mediaFile = /\.(?:mp4|mkv|avi|webm|mov)$/i.test(relative);
+    if (!browser && (sensitive || mediaFile)) return false;
+    if (browser && (protectedArt || sensitive || mediaFile)) {
+        const profile = await webScope.active(request);
+        response.setHeader("Cache-Control", "private, no-store");
+        if (!profile) return false;
+        if (profile.kind === "kids") {
+            if (/\.(?:mp4|mkv|avi|webm|mov)$/i.test(relative)) await kidsUsage.check(profile.id, browser.id);
+            return webScope.allowsAsset(profile, relative);
+        }
+    }
+    return true;
+}
+
+async function allowedMedia(mediaKey, profile, playable = false) {
+    return authorizeMedia(await tvLibraryCache.load(), mediaKey, profile, { playable }).allowed;
+}
+
 async function tvPlayback(device, profileId, mediaKey, clientCapabilities = {}, requestedFallback = "", allowPreparation = true, requestedPositionMs = null) {
     const state = await readUserState(), profile = state.profiles.find((candidate) => candidate.id === profileId);
     if (!profile || (device.allowedProfileIds.length && !device.allowedProfileIds.includes(profileId))) throw new ForbiddenError("Perfil não autorizado.");
-    const library = await tvLibraryCache.load(), profileState = validateProfileState(state.states[profileId] || {}), [type, id] = mediaKey.split(":");
+    const library = await tvLibraryCache.load();
+    const { aliases } = movieIdentityForProfile(library, profile);
+    const profileState = mergeMovieAliases(validateProfileState(state.states[profileId] || {}), aliases);
+    const [type, id] = mediaKey.split(":");
     let item = null, seriesEpisodes = [];
-    if (type === "movie") { const movie = library.movieById.get(id); if (movie && canTvAccess(movie, profile)) item = tvMovie(movie, profileId, profileState); }
+    if (type === "movie") { const movie = library.movieById.get(id); if (movie && authorizeMedia(library, mediaKey, profile, { playable: true }).allowed) item = tvMovie(movie, profileId, profileState); }
     if (type === "episode") {
         const record = library.episodeById.get(id);
-        if (record?.episode && canTvAccess(record.episode, profile)) {
+        if (record?.episode && authorizeMedia(library, mediaKey, profile, { playable: true }).allowed) {
             item = tvEpisode(record.episode, record.series, profileId, profileState);
-            seriesEpisodes = (record.series.seasons || []).flatMap((season) => season.episodes || []).filter((episode) => canTvAccess(episode, profile)).map((episode) => tvEpisode(episode, record.series, profileId, profileState));
+            seriesEpisodes = (record.series.seasons || []).flatMap((season) => season.episodes || []).filter((episode) => authorizeMedia(library, `episode:${episode.id}`, profile, { playable: true }).allowed).map((episode) => tvEpisode(episode, record.series, profileId, profileState));
         }
     }
     if (type === "series") {
         const parent = library.series.find((series) => String(series.id) === id);
-        if (parent && canTvAccess(parent, profile)) {
+        if (parent && authorizeMedia(library, mediaKey, profile, { playable: true }).allowed) {
             const normalizedSeries = tvSeries(parent, profileId, profile, profileState);
-            seriesEpisodes = orderedEpisodes(normalizedSeries);
+            seriesEpisodes = orderedEpisodes(normalizedSeries).filter(episode => authorizeMedia(library, episode.mediaKey, profile, { playable: true }).allowed);
             item = resolveSeriesContinuation(normalizedSeries).episode;
+            if (item && authorizeMedia(library, item.mediaKey, profile, { playable: true }).allowed) mediaKey = item.mediaKey;
+            else item = seriesEpisodes[0] || null;
             if (item) mediaKey = item.mediaKey;
         }
     }
     if (!item) throw new NotFoundError("Conteúdo não encontrado.");
+    if (type === "movie" && aliases.has(mediaKey))
+        return tvPlayback(device, profileId, aliases.get(mediaKey), clientCapabilities, requestedFallback, allowPreparation, requestedPositionMs);
     const source = await resolveMedia(mediaKey), extension = path.extname(source?.originalPath || "").toLowerCase();
     const currentEpisodeIndex = seriesEpisodes.findIndex((episode) => episode.mediaKey === mediaKey), nextEpisode = currentEpisodeIndex >= 0 ? seriesEpisodes[currentEpisodeIndex + 1] || null : null;
+    const kidsPolicy = profile.kind === "kids" ? normalizeKidsPolicy(profile.kidsPolicy, profile.pinHash) : null;
     const base = {
+        ...(kidsPolicy && { kids: true, autoplayAllowed: kidsPolicy.autoplayNext, preferredAudioLanguage: kidsPolicy.audioLanguage }),
         mediaId: item.id, mediaKey, playbackUrl: "", mimeType: "video/*", container: extension.replace(".", ""), videoCodec: "", audioCodec: "", supportsRange: true,
         resumePosition: requestedPositionMs == null
             ? Math.max(0, Math.round(Number(item.progress?.currentTime || 0) * 1000))
@@ -447,24 +573,44 @@ async function tvPlayback(device, profileId, mediaKey, clientCapabilities = {}, 
     };
     if (!source?.originalPath) return { ...base, preparationStatus: "failed", errorType: "source", errorMessage: "O arquivo original não foi encontrado." };
     const mediaState = await mediaStore.get(mediaKey);
-    if (allowPreparation) mediaQueue.prioritize(mediaKey, 100, { prepare: false, preemptOther: true });
     const original = resolvePathInsideLibrary(rootDir, source.originalPath).path;
     const originalStat = await fs.stat(original).catch(() => null);
-    const stale = mediaState?.fingerprint && originalStat && (mediaState.fingerprint.size !== originalStat.size || mediaState.fingerprint.mtimeMs !== Math.round(originalStat.mtimeMs));
-    const outdatedProbe = mediaState?.probe && (Number(mediaState.probe.schemaVersion || 0) < 3 || !Array.isArray(mediaState.probe.chapterMarkers));
-    if (!mediaState?.probe || stale || outdatedProbe) {
+    if (!originalStat?.isFile()) return { ...base, preparationStatus: "failed", errorType: "source", errorMessage: "O arquivo original está indisponível." };
+    if (!isPlayableProbe(mediaState, originalStat)) {
         if (allowPreparation) {
-            if (!mediaState || !["queued", "analyzing"].includes(mediaState.status)) mediaQueue.analyze(mediaKey, { prepare: false, priority: 100 }).catch(() => {});
+            if (!mediaState || !["queued", "analyzing", "processing"].includes(mediaState.status)) {
+                const automatic = Boolean((await mediaStore.settings()).autoPrepare);
+                mediaQueue.analyze(mediaKey, { prepare: automatic, automatic, priority: 100 })
+                    .then(() => mediaQueue.prioritize(mediaKey, 100, { prepare: false, preemptOther: true }))
+                    .catch(() => {});
+            }
             mediaQueue.prioritize(mediaKey, 100, { prepare: false, preemptOther: true });
         }
         return { ...base, preparationStatus: "analyzing", preparationProgress: Number(mediaState?.progress || 0) };
     }
     const probe = mediaState.probe;
-    base.markers = (await markerStore.get(mediaKey, probe)).markers;
+    const seasonKey = mediaKey.startsWith("episode:") ? episodeSeasonKey(library.episodeById.get(item.id)) : "";
+    base.markers = (await markerStore.get(mediaKey, probe, seasonKey)).markers;
     base.thumbnailPath = `/api/v1/tv/thumbnail/${encodeURIComponent(mediaKey)}?profileId=${encodeURIComponent(profileId)}`;
     const playbackRevision = `${Number(originalStat?.size || mediaState.fingerprint?.size || 0)}-${Math.round(Number(originalStat?.mtimeMs || mediaState.fingerprint?.mtimeMs || 0))}`;
     const codecs = { container: probe.container || base.container, videoCodec: probe.video?.codec || "", audioCodec: probe.audioTracks?.[0]?.codec || "", bitrate: Math.round(Number(probe.bitrate || 0)), width: Math.round(Number(probe.video?.width || 0)), height: Math.round(Number(probe.video?.height || 0)), playbackRevision, duration: Math.round(Number(probe.duration || 0) * 1000), audioTracks: (probe.audioTracks || []).map((track) => ({ id: String(track.index), label: track.title || track.language || `Faixa ${track.index}`, language: track.language || "und", codec: track.codec || "" })) };
     if (codecs.duration > 0) base.resumePosition = Math.min(base.resumePosition, Math.max(0, codecs.duration - 2_000));
+    if (!requestedFallback && mediaState.output?.tvOptimized) {
+        const prepared = await readyTvCopy(mediaState, originalStat);
+        if (prepared) {
+            const output = mediaState.output.probe;
+            const plan = selectTvPlaybackPlan(output, clientCapabilities);
+            if (["direct", "legacy"].includes(plan.mode)) {
+                const url = `${item.streamUrl}&source=tv-prepared&revision=${prepared.revision}`;
+                return { ...base, ...codecs, playbackRevision: prepared.revision, container: "mp4",
+                    videoCodec: output.video.codec, audioCodec: output.audioTracks[0]?.codec || "",
+                    audioTracks: output.audioTracks.map((track) => ({ id: String(track.index), label: track.title || track.language || `Faixa ${track.index}`, language: track.language || "und", codec: track.codec || "" })),
+                    bitrate: output.bitrate, width: output.video.width, height: output.video.height,
+                    playbackUrl: url, mimeType: "video/mp4", preparationStatus: "ready", preparationProgress: 100,
+                    playbackMode: "direct", adaptiveReasons: [mediaState.reason] };
+            }
+        }
+    }
     if (["corrupted", "unsupported"].includes(mediaState.strategy) || mediaState.status === "corrupted") return { ...base, ...codecs, preparationStatus: "failed", errorType: mediaState.strategy === "corrupted" ? "decode" : "codec", errorMessage: mediaState.error || mediaState.reason || "A mídia não pôde ser preparada." };
     const detectedPlan = selectTvPlaybackPlan(probe, clientCapabilities);
     const clientPlan = stabilizeTvPlaybackPlan(
@@ -490,14 +636,55 @@ async function tvPlayback(device, profileId, mediaKey, clientCapabilities = {}, 
     }
     if (mediaState.status === "failed") return { ...base, ...codecs, preparationStatus: "failed", errorType: "processing", errorMessage: mediaState.error || "A mídia não pôde ser preparada." };
     if (mediaState.strategy === "direct-play") return { ...base, ...codecs, playbackUrl: item.streamUrl, mimeType: contentTypes[extension] || "video/*", preparationStatus: "ready", preparationProgress: 100, playbackMode: "direct" };
-    if (mediaState.status === "ready" && mediaState.preparedPath) return { ...base, ...codecs, playbackUrl: item.streamUrl, mimeType: "video/mp4", container: "mp4", preparationStatus: "ready", preparationProgress: 100, playbackMode: mediaState.strategy };
+    if (mediaState.status === "ready" && mediaState.preparedPath && !mediaState.output?.tvOptimized) return { ...base, ...codecs, playbackUrl: item.streamUrl, mimeType: "video/mp4", container: "mp4", preparationStatus: "ready", preparationProgress: 100, playbackMode: mediaState.strategy };
     if (!["queued", "processing", "analyzing"].includes(mediaState.status)) mediaQueue.prepare(mediaKey, { priority: 100 }).catch(() => {});
     return { ...base, ...codecs, preparationStatus: "preparing", preparationProgress: Number(mediaState.progress || 0), playbackMode: mediaState.strategy || "prepare", errorType: mediaState.status === "failed" ? "processing" : "", errorMessage: mediaState.status === "failed" ? mediaState.error || "O servidor não conseguiu preparar esta mídia." : "" };
 }
 
+const lastSurprises = new Map();
+async function tvKidsSurprise(device, profileId) {
+    const catalog = await tvCatalog(device, profileId);
+    if (catalog.profile.kind !== "kids") throw new ForbiddenError("Selecione um perfil Kids.");
+    const state = await readUserState(), profile = state.profiles.find(item => item.id === profileId);
+    const library = await tvLibraryCache.load();
+    const identity = `${device.id}:${profileId}`;
+    const recent = lastSurprises.get(identity) || [];
+    const candidates = [...catalog.movies, ...catalog.series]
+        .filter(item => !item.hiddenSuggestion && item.reaction !== "not-for-me");
+    const rank = item => (recent.includes(item.mediaKey) ? -20 + recent.indexOf(item.mediaKey) : 0)
+        + (item.favorite ? 2 : 0) - (item.progress?.currentTime > 0 || item.completed ? 4 : 0);
+    for (const { item } of candidates.map(item => ({ item, score: rank(item) + Math.random() * 4 })).sort((a,b) => b.score-a.score)) {
+        const key = item.type === "series"
+            ? orderedEpisodes(item).find(episode => authorizeMedia(library, episode.mediaKey, profile, { playable: true }).allowed)?.mediaKey
+            : item.mediaKey;
+        if (!key || !authorizeMedia(library, key, profile, { playable: true }).allowed) continue;
+        const source = await resolveMedia(key);
+        if (!source || !await fs.stat(resolvePathInsideLibrary(rootDir, source.originalPath).path).then(stat => stat.isFile() && stat.size > 0).catch(() => false)) continue;
+        if (lastSurprises.size >= 200 && !lastSurprises.has(identity)) lastSurprises.delete(lastSurprises.keys().next().value);
+        lastSurprises.set(identity, [item.mediaKey, ...recent.filter(value => value !== item.mediaKey)].slice(0, 8));
+        return item;
+    }
+    throw new NotFoundError("Nenhum título disponível para sugerir agora.");
+}
+
+async function tvArt(request, response, profileId, mediaKey, backdrop) {
+    const state = await readUserState();
+    const profile = state.profiles.find(item => item.id === profileId);
+    const media = await getTvMediaItem(mediaKey);
+    if (!profile || !media || !(await allowedMedia(mediaKey, profile))) throw new ForbiddenError("Imagem indisponível.");
+    const relative = (backdrop ? media.backdrop : media.thumbnail) || media.thumbnail || media.poster || "";
+    if (!/^assets\/(?:episode-thumbnails|posters|backdrops)\/[^/]+\.(?:jpe?g|png|webp)$/i.test(relative)) {
+        throw new NotFoundError("Imagem indisponível.");
+    }
+    const file = path.resolve(rootDir, relative);
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat?.isFile()) throw new NotFoundError("Imagem indisponível.");
+    return serveMediaFile(file, stat, request, response, { "Content-Type": contentTypes[path.extname(file).toLowerCase()], "Cache-Control": "private, no-store" });
+}
+
 async function tvThumbnail(request, response, profileId, mediaKey, positionMs, allowed) {
     const state = await readUserState(), profile = state.profiles.find(item => item.id === profileId), media = await getTvMediaItem(mediaKey);
-    if (!profile || !media || !canTvAccess(media, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
+    if (!profile || !media || !(await allowedMedia(mediaKey, profile, true))) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
     const source = await resolveMedia(mediaKey), prepared = await mediaStore.get(mediaKey);
     if (!source?.originalPath || !prepared?.probe) { response.writeHead(204); response.end(); return; }
     const file = resolvePathInsideLibrary(rootDir, source.originalPath).path;
@@ -513,13 +700,19 @@ async function tvThumbnail(request, response, profileId, mediaKey, positionMs, a
         response.end(bytes || undefined);
     } finally { response.off("close", cancel); }
 }
-async function tvProgress(profileId, mediaKey) { const state = await readUserState(); if (!state.profiles.some((item) => item.id === profileId)) throw new NotFoundError("Perfil não encontrado."); return validateProfileState(state.states[profileId] || {}).progress[mediaKey] || null; }
-async function tvSaveProgress(profileId, mediaKey, input) { const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId); if (!profile) throw new NotFoundError("Perfil não encontrado."); const media = await getTvMediaItem(mediaKey); if (!media || !canTvAccess(media, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil."); const current = validateProfileState(state.states[profileId] || {}), previous = current.progress[mediaKey], timing = progressWriteTime(previous, input), now = timing.updatedAt, incoming = validateProgress({ ...input, updatedAt: now }, mediaKey), next = mergeWatchProgress(previous, incoming), progress = { ...current.progress, [mediaKey]: next }, completed = next.completed ? [...new Set([...current.completed, mediaKey])] : current.completed.filter((key) => key !== mediaKey), priorBucket = Math.floor(Number(previous?.percentage || 0) / 10), nextBucket = Math.floor(Number(next.percentage || 0) / 10), activityEvents = (next.completed !== Boolean(previous?.completed) || nextBucket > priorBucket) ? [...current.activityEvents, { mediaKey, type: next.completed ? "completed" : "watched", at: now, seconds: Math.max(0, Math.round(next.currentTime - Number(previous?.currentTime || 0))) }].slice(-1000) : current.activityEvents; if (timing.stale) return previous; state.states[profileId] = { ...current, progress, completed, activityEvents, updatedAt: now }; await queueUserStateWrite(state); return next; }
-async function tvSaveFavorite(profileId, mediaKey, enabled) { const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId), media = await getTvMediaItem(mediaKey); if (!profile || !media || !canTvAccess(media, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil."); const current = validateProfileState(state.states[profileId] || {}), legacyId = mediaKey.split(":").slice(1).join(":"), favorites = enabled ? [...new Set([...current.favorites.filter((item) => item !== legacyId), mediaKey])] : current.favorites.filter((item) => item !== mediaKey && item !== legacyId); state.states[profileId] = { ...current, favorites, updatedAt: new Date().toISOString() }; await queueUserStateWrite(state); return { favorite: enabled }; }
+async function movieProfileState(state, profileId, mediaKey) {
+    const library = await tvLibraryCache.load();
+    const profile = state.profiles.find(item => item.id === profileId);
+    const { aliases } = movieIdentityForProfile(library, profile);
+    return { current: mergeMovieAliases(validateProfileState(state.states[profileId] || {}), aliases), key: aliases.get(mediaKey) || mediaKey };
+}
+async function tvProgress(profileId, mediaKey) { const state = await readUserState(), profile = state.profiles.find(item => item.id === profileId); if (!profile || !(await allowedMedia(mediaKey, profile))) throw new NotFoundError("Conteúdo indisponível."); const identity = await movieProfileState(state, profileId, mediaKey); return identity.current.progress[identity.key] || null; }
+async function tvSaveProgress(profileId, mediaKey, input) { const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId); if (!profile) throw new NotFoundError("Perfil não encontrado."); const media = await getTvMediaItem(mediaKey); if (!media || !canTvAccess(media, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil."); const identity = await movieProfileState(state, profileId, mediaKey); mediaKey = identity.key; const current = identity.current, previous = current.progress[mediaKey], timing = progressWriteTime(previous, input), now = timing.updatedAt, incoming = validateProgress({ ...input, updatedAt: now }, mediaKey), next = mergeWatchProgress(previous, incoming), progress = { ...current.progress, [mediaKey]: next }, completed = next.completed ? [...new Set([...current.completed, mediaKey])] : current.completed.filter((key) => key !== mediaKey), priorBucket = Math.floor(Number(previous?.percentage || 0) / 10), nextBucket = Math.floor(Number(next.percentage || 0) / 10), activityEvents = (next.completed !== Boolean(previous?.completed) || nextBucket > priorBucket) ? [...current.activityEvents, { mediaKey, type: next.completed ? "completed" : "watched", at: now, seconds: Math.max(0, Math.round(next.currentTime - Number(previous?.currentTime || 0))) }].slice(-1000) : current.activityEvents; if (timing.stale) return previous; state.states[profileId] = { ...current, progress, completed, activityEvents, updatedAt: now }; await queueUserStateWrite(state); return next; }
+async function tvSaveFavorite(profileId, mediaKey, enabled) { const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId), media = await getTvMediaItem(mediaKey); if (!profile || !media || !(await allowedMedia(mediaKey, profile, true))) throw new ForbiddenError("Conteúdo indisponível para este perfil."); const identity = await movieProfileState(state, profileId, mediaKey); mediaKey = identity.key; const current = identity.current, legacyId = mediaKey.split(":").slice(1).join(":"), favorites = enabled ? [...new Set([...current.favorites.filter((item) => item !== legacyId), mediaKey])] : current.favorites.filter((item) => item !== mediaKey && item !== legacyId); state.states[profileId] = { ...current, favorites, updatedAt: new Date().toISOString() }; await queueUserStateWrite(state); return { favorite: enabled }; }
 async function tvSaveSignal(profileId, mediaKey, action, enabled = true) {
     const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId), media = await getTvMediaItem(mediaKey);
-    if (!profile || !media || !canTvAccess(media, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
-    const current = validateProfileState(state.states[profileId] || {}), now = new Date().toISOString();
+    if (!profile || !media || !(await allowedMedia(mediaKey, profile, true))) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
+    const identity = await movieProfileState(state, profileId, mediaKey); mediaKey = identity.key; const current = identity.current, now = new Date().toISOString();
     if (["like", "not-for-me"].includes(action)) {
         const ratings = { ...current.ratings }; if (enabled) ratings[mediaKey] = action; else delete ratings[mediaKey]; current.ratings = ratings;
     } else if (action === "hide") current.hiddenSuggestions = enabled ? [...new Set([...current.hiddenSuggestions, mediaKey])] : current.hiddenSuggestions.filter((key) => key !== mediaKey);
@@ -534,15 +727,61 @@ async function tvSaveSignal(profileId, mediaKey, action, enabled = true) {
 }
 async function tvSavePreferences(profileId, input) { const state = await readUserState(); if (!state.profiles.some((item) => item.id === profileId)) throw new NotFoundError("Perfil não encontrado."); const current = validateProfileState(state.states[profileId] || {}); state.states[profileId] = validateProfileState({ ...current, preferences: { ...current.preferences, ...input }, updatedAt: new Date().toISOString() }); await queueUserStateWrite(state); return state.states[profileId].preferences; }
 async function tvResetPersonalization(profileId) { const state = await readUserState(); if (!state.profiles.some((item) => item.id === profileId)) throw new NotFoundError("Perfil não encontrado."); const current = validateProfileState(state.states[profileId] || {}); state.states[profileId] = { ...current, ratings: {}, hiddenSuggestions: [], continueDismissed: {}, activityEvents: [], updatedAt: new Date().toISOString() }; await queueUserStateWrite(state); return { reset: true }; }
-async function tvVerifyPin(profileId, pin) { const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId); if (!profile) throw new NotFoundError("Perfil não encontrado."); return !profile.pinHash || verifyPinHash(profile, String(pin || "")); }
-async function tvStream(request, response, mediaKey, profileId, sourceMode = "") { const state = await readUserState(), profile = state.profiles.find((item) => item.id === profileId), item = await getTvMediaItem(mediaKey); if (!profile || !item || !canTvAccess(item, profile)) throw new ForbiddenError("Conteúdo indisponível para este perfil."); const mediaState=await mediaStore.get(mediaKey),cacheKey=`${mediaKey}:${sourceMode}`,cached=tvStreamFileCache.get(cacheKey);let resolved=cached?.expiresAt>Date.now()?cached.path:"",stat=cached?.expiresAt>Date.now()?cached.stat:null;if(!resolved||!stat){const media = await resolveMedia(mediaKey), candidates = [...new Set((sourceMode==="original"?[media?.originalPath,item.originalVideo,item.video]:[mediaState?.preparedPath,media?.originalPath,item.originalVideo,item.video]).filter(Boolean))];for (const candidate of candidates) { const safe = String(candidate).startsWith("data/prepared-media/")?path.resolve(rootDir,candidate):resolvePathInsideLibrary(rootDir, candidate).path, candidateStat = await fs.stat(safe).catch(() => null); if (candidateStat?.isFile()) { resolved = safe; stat = candidateStat; break; } }if(resolved&&stat)tvStreamFileCache.set(cacheKey,{path:resolved,stat,expiresAt:Date.now()+30_000});} if (!resolved || !stat) throw new NotFoundError("Arquivo de mídia não encontrado."); return serveMediaFile(resolved, stat, request, response, { "Content-Type": contentTypes[path.extname(resolved).toLowerCase()] || "application/octet-stream", "Cache-Control": "private, no-transform" }); }
-async function tvHls(request, response, device, sessionId, requested) {
+async function readyTvCopy(item, originalStat) {
+    if (!item?.output?.tvOptimized || !item.output.probe ||
+        !originalStat || !isProbeStillValid(item, originalStat)) return null;
+    const preparedRoot = path.join(rootDir, "data", "prepared-media");
+    const file = path.resolve(rootDir, item.preparedPath || "");
+    if (!file.startsWith(preparedRoot + path.sep)) return null;
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat?.isFile() || !isProbeStillValid(item.output.probe, stat)) return null;
+    return { file, stat, revision: `tv-${stat.size}-${Math.round(stat.mtimeMs)}` };
+}
+
+async function tvStream(request, response, mediaKey, profileId, sourceMode = "", revision = "", deviceId = "") {
+    const state = await readUserState();
+    const profile = state.profiles.find((item) => item.id === profileId);
+    const item = await getTvMediaItem(mediaKey);
+    if (!profile || !item || !(await allowedMedia(mediaKey, profile, true))) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
+    await kidsUsage.check(profileId, deviceId, mediaKey, false, state);
+    const mediaState = await mediaStore.get(mediaKey);
+    if (sourceMode === "tv-prepared") {
+        const media = await resolveMedia(mediaKey);
+        const originalStat = media?.originalPath
+            ? await fs.stat(resolvePathInsideLibrary(rootDir, media.originalPath).path).catch(() => null)
+            : null;
+        const prepared = await readyTvCopy(mediaState, originalStat);
+        if (!prepared || prepared.revision !== revision) throw new NotFoundError("A cópia para TV mudou. Abra o título novamente.");
+        return serveMediaFile(prepared.file, prepared.stat, request, response, { "Content-Type": "video/mp4", "Cache-Control": "private, no-transform" });
+    }
+    const cacheKey = `${mediaKey}:${sourceMode}:${revision}`;
+    const cached = tvStreamFileCache.get(cacheKey);
+    let resolved = cached?.expiresAt > Date.now() ? cached.path : "";
+    let stat = resolved ? cached.stat : null;
+    if (!resolved || !stat) {
+        const media = await resolveMedia(mediaKey);
+        const manualCopy = sourceMode !== "original" && mediaState?.status === "ready" && !mediaState.output?.tvOptimized ? mediaState.preparedPath : "";
+        const candidates = [...new Set([manualCopy, media?.originalPath, item.originalVideo, item.video].filter(Boolean))];
+        for (const candidate of candidates) {
+            const file = candidate === manualCopy ? path.resolve(rootDir, candidate) : resolvePathInsideLibrary(rootDir, candidate).path;
+            if (candidate === manualCopy && !file.startsWith(path.join(rootDir, "data", "prepared-media") + path.sep)) continue;
+            const candidateStat = await fs.stat(file).catch(() => null);
+            if (candidateStat?.isFile()) { resolved = file; stat = candidateStat; break; }
+        }
+        if (resolved && stat) tvStreamFileCache.set(cacheKey, { path: resolved, stat, expiresAt: Date.now() + 30_000 });
+    }
+    if (!resolved || !stat) throw new NotFoundError("Arquivo de mídia não encontrado.");
+    return serveMediaFile(resolved, stat, request, response, { "Content-Type": contentTypes[path.extname(resolved).toLowerCase()] || "application/octet-stream", "Cache-Control": "private, no-transform" });
+}
+async function tvHls(request, response, profileId, deviceId, sessionId, requested) {
     const resolved = await hlsSessions.resolve(sessionId, requested);
     if (!resolved) throw new NotFoundError("Segmento de streaming ainda não está disponível.");
-    const media = await getTvMediaItem(resolved.session?.mediaKey || "");
     const state = await readUserState();
-    const profiles = state.profiles.filter(profile => !device.allowedProfileIds.length || device.allowedProfileIds.includes(profile.id));
-    if (!media || !profiles.some(profile => canTvAccess(media, profile))) throw new ForbiddenError("Conteúdo indisponível para este dispositivo.");
+    const profile = state.profiles.find(item => item.id === profileId);
+    if (!profile || !(await allowedMedia(resolved.session?.mediaKey || "", profile, true))) {
+        throw new ForbiddenError("Conteúdo indisponível para este perfil.");
+    }
+    await kidsUsage.check(profileId, deviceId, resolved.session.mediaKey, false, state);
     const extension = path.extname(resolved.file).toLowerCase();
     if (extension === ".m3u8") {
         // FFmpeg replaces EVENT playlists while the TV polls. Read one snapshot:
@@ -551,14 +790,73 @@ async function tvHls(request, response, device, sessionId, requested) {
         response.writeHead(200, { "Content-Type": contentTypes[extension], "Cache-Control": "private, no-cache, max-age=0", "Content-Length": playlist.length });
         return response.end(request.method === "HEAD" ? undefined : playlist);
     }
-    return serveMediaFile(resolved.file, resolved.stat, request, response, { "Content-Type": contentTypes[extension] || "application/octet-stream", "Cache-Control": "private, max-age=86400, immutable" });
+    return serveMediaFile(resolved.file, resolved.stat, request, response, { "Content-Type": contentTypes[extension] || "application/octet-stream", "Cache-Control": "private, no-store" });
 }
 async function getTvMediaItem(mediaKey) { const [type, id] = String(mediaKey).split(":"), library = await tvLibraryCache.load(); if (type === "movie") return library.movieById.get(id) || null; if (type === "episode") return library.episodeById.get(id)?.episode || null; if (type === "series") return library.series.find((item) => String(item.id) === id) || null; return null; }
 function originalStreamUrl(value, revision = "") { return `${value}${String(value).includes("?") ? "&" : "?"}source=original${revision ? `&revision=${encodeURIComponent(revision)}` : ""}`; }
 async function findLibraryCandidates(mediaKey){const media=await resolveMedia(mediaKey),files=[];for(const root of absoluteLibraryRoots(rootDir))for(const entry of await walkLibraryFiles(root.absolutePath)){const stat=await fs.stat(entry).catch(()=>null);if(!stat||!isProcessableVideo(entry,stat.size))continue;const relative=path.relative(rootDir,entry).replace(/\\/g,"/"),id=crypto.createHash("sha1").update(relative).digest("hex").slice(0,16),match=relocationScore(media,entry,root,stat);files.push({id,name:path.basename(entry),relativePath:relative,size:stat.size,...match});}return files.filter((item)=>item.confidence!=="low").sort((a,b)=>b.score-a.score).slice(0,50);}
 async function walkLibraryFiles(dir){const files=[];for(const entry of await fs.readdir(dir,{withFileTypes:true}).catch(()=>[])){const item=path.join(dir,entry.name);entry.isDirectory()?files.push(...await walkLibraryFiles(item)):files.push(item);}return files;}
 function relocationScore(media,file,root,stat){const normalized=(value)=>String(value||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase(),name=normalized(path.basename(file)),title=normalized(media?.title),tokens=title.split(/[^a-z0-9]+/).filter((token)=>token.length>2),reasons=[];let score=0;const matched=tokens.filter((token)=>name.includes(token));if(tokens.length&&matched.length===tokens.length){score+=50;reasons.push("título correspondente");}else if(matched.length){score+=Math.round(30*matched.length/tokens.length);reasons.push("título parcialmente correspondente");}const year=String(media?.year||"").match(/\d{4}/)?.[0];if(year&&name.includes(year)){score+=15;reasons.push("mesmo ano");}const expectedType=String(media?.mediaType||"");if((expectedType==="movie"&&root.type==="movie")||(expectedType==="episode"&&root.type==="series")){score+=15;reasons.push("mesmo tipo de mídia");}if(media?.audience&&media.audience===root.audience){score+=10;reasons.push("mesma audiência");}if(media?.originalPath&&path.extname(media.originalPath).toLowerCase()===path.extname(file).toLowerCase()){score+=5;reasons.push("mesma extensão");}if(media?.fileSize&&Math.abs(Number(media.fileSize)-stat.size)/Math.max(1,Number(media.fileSize))<.02){score+=5;reasons.push("tamanho semelhante");}return{score:Math.min(100,score),confidence:score>=80?"high":score>=55?"medium":"low",reasons};}
-async function scheduleAutomaticMediaAnalysis(){const tools=await getMediaToolsStatus(rootDir),settings=await mediaStore.settings();if(!settings.autoAnalyze||!tools.ffprobeAvailable)return;const moviesModule=await import(`${pathToFileURL(path.join(rootDir,"data","movies.js")).href}?t=${Date.now()}`),seriesModule=await import(`${pathToFileURL(path.join(rootDir,"data","series.js")).href}?t=${Date.now()}`);const keys=[...moviesModule.getMovies().filter((m)=>m.video&&m.playable!==false).map((m)=>`movie:${m.id}`),...seriesModule.getSeries().flatMap((s)=>(s.seasons||[]).flatMap((season)=>(season.episodes||[]).filter((e)=>e.video).map((e)=>`episode:${e.id}`)))];for(const key of keys){const item=await mediaStore.get(key);if(["queued","analyzing","processing","finalizing"].includes(item?.status))continue;const media=await resolveMedia(key);if(!media)continue;const source=resolvePathInsideLibrary(rootDir,media.originalPath).path,stat=await fs.stat(source).catch(()=>null);if(!stat)continue;if(Number(item?.probe?.schemaVersion||0)>=3&&item?.fingerprint&&item.fingerprint.size===stat.size&&item.fingerprint.mtimeMs===Math.round(stat.mtimeMs))continue;mediaQueue.analyze(key,{prepare:false,priority:-100}).catch((error)=>{if(!/já está na fila/i.test(error.message))console.error(`BRasa mídia ${key} analyze tentativa 1 ${new Date().toISOString()}:`,error.message);});}}
+let automaticScan;
+function scheduleAutomaticMediaAnalysis() {
+    if (!automaticScan) {
+        automaticScan = scanAutomaticMedia().finally(() => { automaticScan = null; });
+    }
+    return automaticScan;
+}
+
+async function scanAutomaticMedia() {
+    // The first pass runs on startup, even when no new files were imported.
+    await mediaQueueRestored;
+    const tools = await getMediaToolsStatus(rootDir);
+    const settings = await mediaStore.settings();
+    if (settings.paused || (!settings.autoAnalyze && !settings.autoPrepare) || !tools.ffprobeAvailable) return;
+    const automatic = Boolean(settings.autoPrepare);
+    const library = await tvLibraryCache.load();
+    const candidates = [
+        ...library.canonicalMovies.map(item => ({ key: "movie:" + item.id, item })),
+        ...[...library.episodeById.values()].map(({ episode }) => ({ key: "episode:" + episode.id, item: episode }))
+    ].filter(({ item }) => item.video && item.playable !== false);
+    const state = await mediaStore.all();
+    // Keep the oldest identity for a shared source, then prioritize recoveries and recent items.
+    const unique = new Map();
+    for (const candidate of candidates) {
+        const file = candidate.item.video.replaceAll("\\", "/").toLowerCase();
+        if (!unique.has(file)) unique.set(file, candidate);
+    }
+    const pending = mediaQueue.snapshot();
+    const busy = new Set([...pending.active, ...pending.queued].map(job => job.mediaKey));
+    let available = Math.max(0, 4 - busy.size);
+    if (!available) return;
+    const sorted = [...unique.values()].sort((a, b) => {
+        const failed = candidate => Number(state.items[candidate.key]?.status === "failed");
+        return failed(b) - failed(a) || (Date.parse(b.item.addedAt) || 0) - (Date.parse(a.item.addedAt) || 0);
+    });
+    for (const { key } of sorted) {
+        if (busy.has(key)) continue;
+        const item = state.items[key];
+        const media = await resolveMedia(key);
+        if (!media) continue;
+        const stat = await fs.stat(resolvePathInsideLibrary(rootDir, media.originalPath).path).catch(() => null);
+        if (!stat?.isFile() || !stat.size) continue;
+        const sourceUnchanged = isProbeStillValid(item, stat);
+        if (item?.status === "cancelled" && (!item.fingerprint || sourceUnchanged)) continue;
+        if (sourceUnchanged && item.status === "corrupted") continue;
+        const currentRevision = item?.tvPreparationRevision === TV_PREPARATION_REVISION;
+        const recentFailure = item?.status === "failed" && Date.now() - Date.parse(item.updatedAt) < 30 * 60_000;
+        if (recentFailure && !item.fingerprint) continue;
+        if (sourceUnchanged && item.status === "failed" && (currentRevision || !automatic)) continue;
+        const waitingForEncoder = tools.ffmpegAvailable && item?.automaticPreparation && item.status === "pending";
+        const preparedMissing = item?.status === "ready" && item.output?.tvOptimized && !await readyTvCopy(item, stat);
+        if (isCurrentProbe(item, stat) && !(automatic && (!currentRevision || waitingForEncoder || preparedMissing))) continue;
+        try {
+            await mediaQueue.analyze(key, { prepare: automatic, automatic, priority: -100 });
+            if (--available === 0) break;
+        } catch (error) {
+            if (!/já está na fila/i.test(error.message)) console.error("BRasa mídia " + key + ": " + error.message);
+        }
+    }
+}
 
 async function readJsonBody(request) {
     const chunks = [];

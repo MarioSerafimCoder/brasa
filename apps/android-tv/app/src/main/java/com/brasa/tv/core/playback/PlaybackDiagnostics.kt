@@ -36,16 +36,25 @@ import java.util.UUID
     val indications: List<String> = emptyList(), val events: List<PlaybackEvent> = emptyList(),
 )
 
-/** Two substantial interruptions in two minutes justify preparing an adaptive stream.
+/** Repeated interruptions in two minutes justify preparing an adaptive stream.
  * Startup, seeking and deliberate pauses never enter this policy. */
 class AdaptiveFallbackPolicy {
-    private val interruptions = ArrayDeque<Long>()
+    private val interruptions = ArrayDeque<Pair<Long, Long>>()
+    private val decoderInterruptions = ArrayDeque<Long>()
     private var requested = false
     fun onInterruption(nowMs: Long, durationMs: Long, direct: Boolean): Boolean {
-        if (!direct || requested || durationMs < 1_500) return false
-        while (interruptions.isNotEmpty() && nowMs - interruptions.first() > 120_000) interruptions.removeFirst()
-        interruptions.addLast(nowMs)
-        if (interruptions.size < 2) return false
+        if (!direct || requested || durationMs < 250) return false
+        while (interruptions.isNotEmpty() && nowMs - interruptions.first().first > 120_000) interruptions.removeFirst()
+        interruptions.addLast(nowMs to durationMs)
+        if (interruptions.count { it.second >= 1_500 } < 2 && interruptions.size < 4) return false
+        requested = true
+        return true
+    }
+    fun onDroppedFrames(nowMs: Long, frames: Int, originalVideo: Boolean): Boolean {
+        if (!originalVideo || requested || frames < 20) return false
+        while (decoderInterruptions.isNotEmpty() && nowMs - decoderInterruptions.first() > 120_000) decoderInterruptions.removeFirst()
+        decoderInterruptions.addLast(nowMs)
+        if (decoderInterruptions.size < 2) return false
         requested = true
         return true
     }
@@ -56,10 +65,11 @@ class PlaybackDiagnosticsRecorder(
     private val mediaKey: String,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val clock: () -> Long = SystemClock::elapsedRealtime,
+    requestedAt: Long? = null,
     private val send: suspend (PlaybackBatch) -> Unit,
 ) {
     private val id = UUID.randomUUID().toString()
-    private val startedAt = clock()
+    private val startedAt = requestedAt ?: clock()
     private val queue = ArrayDeque<PlaybackEvent>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var sequence = 0
@@ -71,7 +81,7 @@ class PlaybackDiagnosticsRecorder(
     var transitioning = false; private set
     val fallback = AdaptiveFallbackPolicy()
     init {
-        record(PlaybackEvent(kind = "start"))
+        record(PlaybackEvent(kind = "start", reason = if (requestedAt == null) "" else "startup"))
         scope.launch {
             var failures = 0
             while (isActive) {
@@ -110,6 +120,7 @@ class PlaybackDiagnosticsRecorder(
                 if (sample != null) queue.remove(sample) else queue.removeFirst()
             }
         }
+        if (event.kind == "first_frame") wake.trySend(Unit)
     }
     fun finish() { beforeFinish?.invoke(); record(PlaybackEvent(kind = "end")); synchronized(queue) { finished = true }; wake.trySend(Unit) }
 }
@@ -118,11 +129,12 @@ class PlaybackDiagnosticsAttachment(
     private val player: ExoPlayer,
     private val info: PlaybackInfo,
     private val recorder: PlaybackDiagnosticsRecorder,
-    private val onAdaptiveFallback: () -> Unit,
+    private val onAdaptiveFallback: (String) -> Unit,
     private val onQuality: (Int) -> Unit,
 ) : Player.Listener, AnalyticsListener {
     private var ready = player.playbackState == Player.STATE_READY
     private var ignoreBufferUntil = 0L
+    private var ignoreDecoderUntil = 0L
     private var bufferingAt: Long? = null
     private var pausedAt: Long? = null
     private var bandwidth = 0L
@@ -135,24 +147,25 @@ class PlaybackDiagnosticsAttachment(
         bufferMs = player.totalBufferedDuration.coerceAtLeast(0), bandwidthBps = bandwidth,
         bitrate = bitrate.coerceAtLeast(0), height = height.coerceAtLeast(0), errorCode = error, droppedFrames = dropped, reason = reason,
     )
-    fun sample() { recorder.record(event("sample")) }
+    fun sample() { if (player.isPlaying) recorder.record(event("sample")) }
     private fun closeBuffer(allowFallback: Boolean = false) {
         val start = bufferingAt ?: return
         bufferingAt = null
         val now = SystemClock.elapsedRealtime()
         recorder.record(event("buffer_end", now - start))
-        if (allowFallback && recorder.fallback.onInterruption(now, now - start, info.playbackMode == "direct")) onAdaptiveFallback()
+        if (allowFallback && recorder.fallback.onInterruption(now, now - start, info.playbackMode == "direct" || info.videoCopied)) onAdaptiveFallback("network")
     }
     override fun onPlaybackStateChanged(state: Int) {
         if (state == Player.STATE_BUFFERING && ready && SystemClock.elapsedRealtime() >= ignoreBufferUntil && player.playWhenReady && bufferingAt == null) {
             bufferingAt = SystemClock.elapsedRealtime(); recorder.record(event("buffer_start"))
         }
-        if (state == Player.STATE_READY) { ready = true; ignoreBufferUntil = 0L; closeBuffer(allowFallback = true) }
+        if (state == Player.STATE_READY) { ready = true; closeBuffer(allowFallback = true) }
         if (state == Player.STATE_ENDED) { closeBuffer(); recorder.record(event("ended")) }
     }
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
             closeBuffer(); ignoreBufferUntil = SystemClock.elapsedRealtime() + 2_000
+            ignoreDecoderUntil = ignoreBufferUntil
             recorder.record(event("seek", reason = "seek"))
         }
     }
@@ -168,7 +181,10 @@ class PlaybackDiagnosticsAttachment(
             if (player.playbackState == Player.STATE_BUFFERING) onPlaybackStateChanged(Player.STATE_BUFFERING)
         }
     }
-    override fun onRenderedFirstFrame() { recorder.record(event("first_frame")) }
+    override fun onRenderedFirstFrame() {
+        ignoreDecoderUntil = SystemClock.elapsedRealtime() + 3_000
+        recorder.record(event("first_frame"))
+    }
     override fun onPlayerError(error: PlaybackException) { closeBuffer(); recorder.record(event("error", error = error.errorCode)) }
     override fun onLoadError(eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData, error: IOException, wasCanceled: Boolean) {
         if (!wasCanceled) recorder.record(event("error", error = when (error) {
@@ -179,10 +195,16 @@ class PlaybackDiagnosticsAttachment(
     }
     override fun onBandwidthEstimate(eventTime: AnalyticsListener.EventTime, totalLoadTimeMs: Int, totalBytesLoaded: Long, bitrateEstimate: Long) { bandwidth = bitrateEstimate.coerceAtLeast(0) }
     override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: Format, decoderReuseEvaluation: DecoderReuseEvaluation?) {
-        height = format.height; bitrate = format.bitrate.toLong()
+        height = format.height; bitrate = format.bitrate.toLong().takeIf { it > 0 } ?: info.bitrate
         onQuality(height); recorder.record(event("quality"))
     }
-    override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) { recorder.record(event("dropped_frames", dropped = droppedFrames)) }
+    override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+        recorder.record(event("dropped_frames", dropped = droppedFrames))
+        val now = SystemClock.elapsedRealtime()
+        if (ready && player.isPlaying && now >= maxOf(ignoreBufferUntil, ignoreDecoderUntil) && !recorder.transitioning &&
+            recorder.fallback.onDroppedFrames(now, droppedFrames, info.playbackMode == "direct" || info.videoCopied))
+            onAdaptiveFallback("decoder")
+    }
     fun detach() {
         if (detached) return
         detached = true

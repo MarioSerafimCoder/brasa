@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,8 +84,11 @@ internal fun PlayerOverlay(
     seekThumbnail: android.graphics.Bitmap?,
     progressStatus: ProgressSyncState,
     error: MutableState<String>,
+    introProfileId: String?,
+    onMarkersSaved: (List<com.brasa.tv.core.model.PlaybackMarker>) -> Unit,
     actions: PlayerOverlayActions,
 ) {
+    val introEditor = remember(info.mediaKey, info.playbackRevision) { IntroEditorState() }
     var ended by controls.ended
     var position by controls.position
     var duration by controls.duration
@@ -122,6 +126,9 @@ internal fun PlayerOverlay(
             .onPreviewKeyEvent { event ->
                 if (event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN)
                     return@onPreviewKeyEvent false
+                if (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK)
+                    return@onPreviewKeyEvent false
+                if (ended || controls.creditsVisible.value) return@onPreviewKeyEvent false
                 val wasVisible = controlsVisible
                 revealControls()
                 when (event.nativeKeyEvent.keyCode) {
@@ -221,7 +228,7 @@ internal fun PlayerOverlay(
             }
         }
 
-        if (controlsVisible && loadError.isBlank()) {
+        if (controlsVisible && loadError.isBlank() && !ended && !controls.creditsVisible.value) {
             Box(
                 Modifier.fillMaxSize()
                     .background(
@@ -412,7 +419,8 @@ internal fun PlayerOverlay(
                     horizontalArrangement = Arrangement.Center,
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
-                    BrasaButton("10s", { seekBy(-10_000) }, leadingIcon = BrasaIcon.Replay)
+                    if (info.kids) BrasaButton("Voltar", actions.exit)
+                    else BrasaButton("10s", { seekBy(-10_000) }, leadingIcon = BrasaIcon.Replay)
                     Spacer(Modifier.width(11.dp))
                     BrasaButton(
                         if (playRequested) "Pausar" else "Reproduzir",
@@ -430,7 +438,12 @@ internal fun PlayerOverlay(
                         leadingIcon = if (playRequested) BrasaIcon.Pause else BrasaIcon.Play,
                     )
                     Spacer(Modifier.width(11.dp))
-                    BrasaButton("10s", { seekBy(10_000) }, leadingIcon = BrasaIcon.Forward)
+                    if (!info.kids) BrasaButton("10s", { seekBy(10_000) }, leadingIcon = BrasaIcon.Forward)
+                    if (info.nextEpisode != null) {
+                        Spacer(Modifier.width(11.dp))
+                        BrasaButton("Próximo episódio", { actions.onNext(info.nextEpisode) },
+                            enabled = !controls.nextRequested.value)
+                    }
                     Spacer(Modifier.width(22.dp))
                     BrasaButton(
                         "Áudio",
@@ -447,7 +460,10 @@ internal fun PlayerOverlay(
                             revealControls()
                         },
                     )
-                    if (info.playbackMode == "hls") {
+                    if (introProfileId != null && info.mediaKey.startsWith("episode:") && info.playbackRevision.isNotBlank()) {
+                        IntroEditorButton(introEditor, info, player) { centerNotice = it; revealControls() }
+                    }
+                    if (!info.kids && info.playbackMode == "hls") {
                         Spacer(Modifier.width(9.dp))
                         BrasaButton(
                             selectedQuality,
@@ -459,7 +475,7 @@ internal fun PlayerOverlay(
                         )
                     }
                     Spacer(Modifier.width(9.dp))
-                    BrasaButton(
+                    if (!info.kids) BrasaButton(
                         "Informações",
                         {
                             technicalInfoVisible = true
@@ -485,6 +501,13 @@ internal fun PlayerOverlay(
             )
         }
 
+        if (introProfileId != null) {
+            IntroEditorConfirmation(introEditor, info, introProfileId, serverBaseUrl, container, onMarkersSaved) {
+                centerNotice = it
+                revealControls()
+            }
+        }
+
         PlayerTracks(
             trackDialogType,
             currentTracks,
@@ -502,6 +525,6 @@ internal fun PlayerOverlay(
             restoreTrackFocus = true
         }
 
-        PlayerEndPanel(info, selected, related, settings, controls, actions)
+        if (loadError.isBlank()) PlayerEndPanel(info, selected, related, settings, controls, actions)
     }
 }

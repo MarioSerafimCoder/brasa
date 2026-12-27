@@ -114,7 +114,7 @@ class TvScreenReviewTest {
         listOf(.8f, .9f, 1f, 1.1f).forEach {
             compose.runOnIdle { scale = it }
             compose.onNodeWithText("Reprodução").performClick()
-            assertLabelFits("Próximo episódio automático — Desativado")
+            assertLabelFits("Próximo episódio automático — Ativado")
             compose.onNodeWithText("Interface").performClick()
             assertLabelFits("Confortável — Ativado")
             compose.onNodeWithText("Conta e aplicativo").performClick()

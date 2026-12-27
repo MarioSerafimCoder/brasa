@@ -37,6 +37,7 @@ import com.brasa.tv.designsystem.rememberCatalogFocus
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
@@ -79,21 +80,29 @@ fun SearchScreen(
     onRefresh: () -> Unit,
     onBack: () -> Unit,
     onHome: () -> Unit,
+    onProfiles: () -> Unit = {},
+    onSettings: () -> Unit = {},
+    onLoadMore: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     LaunchedEffect(state.profile?.id) { if (state.profile != null) onRefresh() }
     var query by rememberSaveable(state.profile?.id) { mutableStateOf("") }
     var selectedGenre by rememberSaveable(state.profile?.id) { mutableStateOf("Todos") }
-    val deviceSettings by settingsStore.values.collectAsState(initial = AppSettings())
+    val localSettings by settingsStore.values.collectAsState(initial = AppSettings())
+    val isKids = state.profile?.kind == "kids"
+    val deviceSettings = if (isKids) localSettings.copy(recentSearches = emptyList()) else localSettings
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val voiceIntent = remember { Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply { putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM); putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR"); putExtra(RecognizerIntent.EXTRA_PROMPT, "O que você quer assistir?") } }
     val voiceAvailable = remember { voiceIntent.resolveActivity(context.packageManager) != null }
     val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { spoken -> query = spoken; onSearch(spoken); scope.launch { state.profile?.id?.let { settingsStore.addRecentSearch(it, spoken) } } }
+        if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { spoken -> query = spoken; onSearch(spoken); if (!isKids) scope.launch { state.profile?.id?.let { settingsStore.addRecentSearch(it, spoken) } } }
     }
     val focusMemory = rememberCatalogFocus("search:${state.profile?.id}")
     val searchFocus = remember { FocusRequester() }
+    val belowSearchFocus = remember { FocusRequester() }
+    var clearedHistory by remember(state.profile?.id) { mutableStateOf<List<String>>(emptyList()) }
+    fun rememberSearch() { val profileId = state.profile?.id ?: return; val term = query.trim(); if(!isKids && term.length >= 2) scope.launch { settingsStore.addRecentSearch(profileId, term) } }
     LaunchedEffect(state.profile?.id) {
         if (focusMemory.selectedKey.isBlank()) {
             withFrameNanos { }
@@ -112,7 +121,7 @@ fun SearchScreen(
     val cardDensity = LocalCardDensity.current
     val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     focusMemory.RestoreItems(results.map { it.mediaKey }) { gridState.scrollToItem(it) }
-    LaunchedEffect(query, state.profile?.id) { if (query.trim().length >= 2) { delay(800); state.profile?.id?.let { settingsStore.addRecentSearch(it, query) } } }
+
 
     Column(Modifier.fillMaxSize().background(BrasaBackground).padding(horizontal = BrasaSpacing.safe)) {
         BrasaTopBar(
@@ -124,6 +133,8 @@ fun SearchScreen(
             onCollections = onCollections,
             onMyList = onMyList,
             onSearch = {},
+            onProfiles = onProfiles,
+            onSettings = onSettings,
             profileInitials = state.profile?.initials.orEmpty(),
         )
         Spacer(Modifier.height(14.dp))
@@ -138,7 +149,8 @@ fun SearchScreen(
                 BrasaTextField(
                     value = query,
                     onValueChange = { query = it; onSearch(it) },
-                    modifier = Modifier.weight(1f).focusRequester(searchFocus).testTag("search-field"),
+                    modifier = Modifier.weight(1f).focusRequester(searchFocus).focusProperties { down = belowSearchFocus }.testTag("search-field"),
+                    onDone = { rememberSearch() },
                     placeholder = "Buscar na biblioteca",
                 )
                 if (query.isNotBlank()) BrasaButton("Limpar", { query = ""; onSearch("") })
@@ -148,14 +160,15 @@ fun SearchScreen(
         if (!voiceAvailable) Text("A busca por voz não está disponível nesta TV; use o teclado ou os filtros.", color = BrasaTextMuted, fontSize = BrasaType.metadata)
         if (query.isBlank() && deviceSettings.recentSearches.isNotEmpty()) {
             Spacer(Modifier.height(8.dp)); LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(deviceSettings.recentSearches.take(8), key = { it }) { recent -> BrasaButton(recent, { query = recent; onSearch(recent) }, style = BrasaButtonStyle.Ghost) }
-                item { BrasaButton("Limpar histórico", { scope.launch { state.profile?.id?.let { settingsStore.clearRecentSearches(it) } } }, style = BrasaButtonStyle.Ghost) }
+                items(deviceSettings.recentSearches.take(8), key = { it }) { recent -> BrasaButton(recent, { query = recent; onSearch(recent) }, modifier = if (recent == deviceSettings.recentSearches.first()) Modifier.focusRequester(belowSearchFocus) else Modifier, style = BrasaButtonStyle.Ghost) }
+                item { BrasaButton("Limpar histórico", { clearedHistory = deviceSettings.recentSearches; scope.launch { state.profile?.id?.let { settingsStore.clearRecentSearches(it) }; searchFocus.requestFocus() } }, style = BrasaButtonStyle.Ghost) }
             }
         }
+        if (clearedHistory.isNotEmpty()) BrasaButton("Histórico apagado · Desfazer", { val previous = clearedHistory; scope.launch { state.profile?.id?.let { id -> previous.asReversed().forEach { settingsStore.addRecentSearch(id, it) } }; clearedHistory = emptyList(); searchFocus.requestFocus() } }, style = BrasaButtonStyle.Ghost)
         Spacer(Modifier.height(9.dp))
         LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(listOf("Todos") + genres, key = { it }) { genre ->
-                BrasaButton(genreLabel(genre), { selectedGenre = genre }, style = if (genreIdentity(selectedGenre) == genreIdentity(genre)) BrasaButtonStyle.Primary else BrasaButtonStyle.Ghost)
+                BrasaButton(genreLabel(genre), { selectedGenre = genre }, modifier = if (genre == "Todos" && (query.isNotBlank() || deviceSettings.recentSearches.isEmpty())) Modifier.focusRequester(belowSearchFocus) else Modifier, style = if (genreIdentity(selectedGenre) == genreIdentity(genre)) BrasaButtonStyle.Primary else BrasaButtonStyle.Ghost)
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -163,7 +176,7 @@ fun SearchScreen(
             Text("Buscando…", color = BrasaTextMuted, fontSize = BrasaType.body)
         } else if (state.searchError.isNotBlank()) {
             Text(state.searchError, color = Color(0xFFFF8A80), fontSize = BrasaType.body)
-        } else if ((query.isNotBlank() || selectedGenre != "Todos") && results.isEmpty()) {
+        } else if ((query.isNotBlank() || selectedGenre != "Todos") && results.isEmpty() && state.nextSearchOffset == null) {
             Text("Nenhum conteúdo encontrado para esta busca.", color = BrasaTextMuted, fontSize = BrasaType.body)
         } else if (query.isNotBlank() || selectedGenre != "Todos") {
             Text("${results.size} resultado(s)", color = BrasaTextMuted, fontSize = BrasaType.metadata)
@@ -180,7 +193,12 @@ fun SearchScreen(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = BrasaSpacing.x6),
         ) {
             items(results, key = { it.mediaKey }) { item ->
-                MediaCard(item, { focusMemory.select(item.mediaKey); onItem(item) }, modifier = focusMemory.modifier(item.mediaKey), format = MediaCardFormat.Landscape)
+                MediaCard(item, { val term = query.trim(); val id = state.profile?.id; scope.launch { if (!isKids && id != null && term.length >= 2) settingsStore.addRecentSearch(id, term); focusMemory.select(item.mediaKey); onItem(item) } }, modifier = focusMemory.modifier(item.mediaKey), format = MediaCardFormat.Landscape)
+            }
+            if (query.isNotBlank() && state.nextSearchOffset != null) {
+                item(key = "more-results") {
+                    BrasaButton("Carregar mais resultados", onLoadMore, enabled = !state.searching)
+                }
             }
         }
     }

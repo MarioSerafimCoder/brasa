@@ -1,7 +1,7 @@
-﻿import { getMovies } from "../../data/movies.js";
+﻿import { kidsGroups } from "../services/web-catalog.js";
 import { applyPreferences } from "../utils/preferences.js";
-import { getAvailableMovies } from "../../data/movies.js";
-import { filterContentByProfile, initializeProfiles } from "../utils/profiles.js";
+import { getAvailableMovies } from "../services/web-catalog.js";
+import { filterContentByProfile, getActiveProfile, isKidsProfile, initializeProfiles } from "../utils/profiles.js";
 import { escapeAttribute, escapeHtml } from "../utils/html.js";
 import { installPageTransitions } from "../utils/navigation.js";
 import { installPageSidebar } from "../utils/page-layout.js?v=streaming-20260709a";
@@ -90,6 +90,15 @@ function render() {
         }
     );
 
+    if (isKidsProfile(getActiveProfile())) {
+        const normalize = value => String(value || "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+        const query = normalize(searchInput.value).trim();
+        const groups = query ? kidsGroups.filter(group => normalize(group.name).includes(query) ||
+            group.items.some(item => normalize(item.franchise).includes(query))) : [];
+        if (groups.length) movieGrid.insertAdjacentHTML("afterbegin", groups.map(group =>
+            `<a class="button button--primary" href="../index.html#kids-${encodeURIComponent(group.id)}">${escapeHtml(group.name)}</a>`
+        ).join(""));
+    }
     clearSearch.hidden = !searchInput.value.trim();
     resultSummary.textContent = formatSummary(filtered.length, movies.length);
     refreshIcons();

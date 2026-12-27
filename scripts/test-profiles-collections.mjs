@@ -11,7 +11,7 @@ assert.equal(canAccessContent({audience:"general",contentRating:"10"},kids),true
 assert.equal(canAccessContent({audience:"general",contentRating:"14"},kids),false);
 assert.equal(canAccessContent({audience:"general"},kids),false);
 assert.equal(canAccessContent({audience:"adult",contentRating:"L"},kids),false);
-assert.equal(canAccessContent({audience:"kids"},kids),true);
+assert.equal(canAccessContent({audience:"kids"},kids),false);
 assert.equal(getContentAudience({kids:true}),"kids");
 assert.equal(getContentAudience({}),"general");
 assert.equal(isKidsContentRating("TV-Y7"),true);

@@ -9,6 +9,7 @@ export function createStaticFiles({
   rootDir,
   startupNetworkSettings,
   sendJson,
+  authorizeStatic = () => true,
 }) {
   const streamChunkSize = 256 * 1024;
   let activeMediaStreams = 0;
@@ -17,12 +18,19 @@ export function createStaticFiles({
       decodeURIComponent(pathname).replace(/^\/+/, "") || "index.html";
     const absolutePath = path.resolve(rootDir, safePath);
 
-    if (!absolutePath.startsWith(rootDir)) {
+    const relative = path.relative(rootDir, absolutePath).replace(/\\/g, "/").toLowerCase();
+    if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative) ||
+      relative.split("/").some((segment) => segment.startsWith(".")) ||
+      /^data\/(?:devices(?:[./-]|$)|admin-logs(?:[./-]|$)|user-state(?:[./-]|$)|android-tv-updates(?:\/|$))/.test(relative)) {
       response.writeHead(403);
       response.end("Forbidden");
       return;
     }
 
+    if (!await authorizeStatic(relative, request, response)) {
+      sendJson(response, 403, { ok: false, message: "Arquivo indisponível para esta sessão." });
+      return;
+    }
     const stat = await fs.stat(absolutePath).catch(() => null);
 
     if (!stat) {
@@ -40,7 +48,7 @@ export function createStaticFiles({
     const etag = createEtag(stat);
     const headers = {
       "Content-Type": contentTypes[extension] || "application/octet-stream",
-      "Cache-Control": getCacheControl(absolutePath, extension),
+      "Cache-Control": response.getHeader("Cache-Control") || getCacheControl(absolutePath, extension),
       ETag: etag,
       "Last-Modified": stat.mtime.toUTCString(),
     };

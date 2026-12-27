@@ -18,7 +18,7 @@ class NextEpisodePreparer(private val http: BrasaHttpClient, private val cache: 
     private val busy = AtomicBoolean(false)
     fun cancel() { cancelled = true; writer?.cancel() }
     suspend fun prepare(base: String, info: PlaybackInfo, cacheKey: String) {
-        if (info.playbackMode != "direct" || !info.supportsRange || info.preparationStatus != "ready" || !busy.compareAndSet(false, true)) return
+        if (info.kids || info.playbackMode != "direct" || !info.supportsRange || info.preparationStatus != "ready" || !busy.compareAndSet(false, true)) return
         cancelled = false
         try {
             val simpleCache = cache.getOrCreate()

@@ -3869,3 +3869,20 @@ main{
     }
 }
 
+
+.kids-discovery { margin-block: 2rem; }
+.kids-items { display:flex; gap:1rem; overflow-x:auto; padding:.5rem; }
+.kids-items a { min-width:10rem; border-radius:1rem; background:#152947; color:white; text-decoration:none; padding:.75rem; display:grid; gap:.5rem; }
+.kids-items img { width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:.5rem; }
+.kids-items a:focus-visible { outline:3px solid #ffd95a; }
+.kids-playback-notice { background:#172843; color:white; padding:.6rem; }
+
+html[data-profile-kind="kids"] .kids-home-hero { min-height: min(55vh, 31rem); border-radius: 1.25rem; background: #132443; color: #fff; }
+html[data-profile-kind="kids"] .kids-home-hero .hero__title { color: #ffda68; }
+html[data-profile-kind="kids"] .kids-home-hero .hero__description { color: #eff4ff; }
+html[data-profile-kind="kids"] .kids-discovery h2 { color: #eef3ff; }
+.kids-items a > span { align-self:end; }
+
+html[data-profile-kind="kids"] #content { margin-top: 1rem; }
+html[data-profile-kind="kids"] .kids-discovery { padding-inline: var(--content-padding); }
+html[data-profile-kind="kids"] .carousel__title, html[data-profile-kind="kids"] .carousel h2 { color:#eef3ff; }

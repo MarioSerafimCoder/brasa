@@ -39,6 +39,8 @@ class NavigationRestorationTest {
                 }
             }
         }
+        compose.onNodeWithText("Ordem: Adicionados recentemente").performClick()
+        compose.onNodeWithText("Padrão").performClick()
         compose.onAllNodes(hasScrollToIndexAction()).onLast().performScrollToIndex(64)
         compose.onNodeWithText("Item 65").performClick()
         compose.onNodeWithText("Atualizar e voltar").performClick()
@@ -62,7 +64,8 @@ class NavigationRestorationTest {
             }
         }
         compose.onNodeWithText("Aventura").performClick()
-        compose.onNodeWithText("Ordem: Padrão").performClick()
+        compose.onNodeWithText("Ordem: Adicionados recentemente").performClick()
+        compose.onNodeWithText("Nome A–Z").performClick()
         compose.onNodeWithText("Filme C").assertDoesNotExist()
         compose.onNodeWithText("Filme Z").performClick()
         compose.onNodeWithText("Voltar aos filmes").performClick()

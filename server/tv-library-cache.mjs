@@ -1,3 +1,4 @@
+import { movieIdentities } from "./tv-movie-identity.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +9,7 @@ export function createTvLibraryCache(rootDir, { checkIntervalMs = 500, now = () 
         series: path.join(rootDir, "data", "series.js"),
         collections: path.join(rootDir, "data", "collections.js")
     };
+    const overridesPath = path.join(rootDir, "data", "admin-overrides.json");
     let checkedAt = 0, signature = "", value = null, loading = null;
 
     async function load() {
@@ -30,19 +32,31 @@ export function createTvLibraryCache(rootDir, { checkIntervalMs = 500, now = () 
 
     async function refreshLibrary(loadedAt) {
         const stats = await Promise.all(Object.values(files).map((file) => fs.stat(file)));
-        const nextSignature = stats.map((stat) => `${stat.size}:${Math.round(stat.mtimeMs)}`).join("|");
+        const overridesStat = await fs.stat(overridesPath).catch(error => { if (error.code !== "ENOENT") throw error; return null; });
+        const nextSignature = [...stats, overridesStat].map(stat => stat ? `${stat.size}:${Math.round(stat.mtimeMs)}` : "").join("|");
         if (value && nextSignature === signature) return value;
         const [movieModule, seriesModule, collectionModule] = await Promise.all(
             Object.values(files).map((file, index) => importModule(`${pathToFileURL(file).href}?v=${encodeURIComponent(`${nextSignature}-${index}`)}`))
         );
-        const movies = movieModule.getMovies(), series = seriesModule.getSeries();
+        const overrides = overridesStat ? JSON.parse(await fs.readFile(overridesPath, "utf8")) : {};
+        function apply(type, item) {
+            const fields = overrides[`${type}:${item.id}`]?.fields;
+            return fields ? { ...item, ...fields } : item;
+        }
+        const movies = movieModule.getMovies().map(movie => apply("movie", movie));
+        const series = seriesModule.getSeries().map(show => ({
+            ...apply("series", show),
+            seasons: (show.seasons || []).map(season => ({
+                ...season, episodes: (season.episodes || []).map(episode => apply("episode", episode))
+            }))
+        }));
         const movieById = new Map(movies.map((item) => [String(item.id), item]));
         const episodeRecords = series.flatMap((parent) => (parent.seasons || []).flatMap((season) =>
-            (season.episodes || []).map((episode) => ({ episode, series: parent }))
+            (season.episodes || []).map((episode) => ({ episode, series: parent, season }))
         ));
         const episodeById = new Map(episodeRecords.map((record) => [String(record.episode.id), record]));
         signature = nextSignature;
-        value = { movies, series, collections: collectionModule.collections || [], movieById, episodeById, loadedAt };
+        value = { movies, ...movieIdentities(movies), series, collections: collectionModule.collections || [], movieById, episodeById, loadedAt };
         return value;
     }
 

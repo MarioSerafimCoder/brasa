@@ -3,6 +3,7 @@ package com.brasa.tv.designsystem
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
@@ -275,7 +276,7 @@ fun MediaCard(
                 .aspectRatio(imageRatio)
                 .clip(RoundedCornerShape(11.dp))
                 .background(Brush.linearGradient(listOf(BrasaSurfaceElevated, BrasaBackground)))
-                .border(if (focused) 3.dp else 1.dp, if (focused) BrasaOrange else BrasaBorder, RoundedCornerShape(11.dp)),
+                .border(if (focused) 3.dp else 1.dp, if (focused) BrasaFocus else BrasaBorder, RoundedCornerShape(11.dp)),
         ) {
             AsyncImage(
                 model = if (poster) item.poster.ifBlank { item.backdrop } else item.backdrop.ifBlank { item.poster },
@@ -290,7 +291,7 @@ fun MediaCard(
             )
             if (format == MediaCardFormat.Landscape) {
                 Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
-                    Text(item.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(item.title, modifier = if (focused) Modifier.basicMarquee() else Modifier, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(metadata(item), color = BrasaTextMuted, fontSize = 14.sp, maxLines = 1)
                 }
             }
@@ -323,9 +324,10 @@ fun MediaCard(
         }
         if (poster) {
             Column(Modifier.fillMaxWidth().heightIn(min = if (compact) 50.dp else 64.dp).padding(horizontal = if (compact) 7.dp else 11.dp, vertical = if (compact) 6.dp else 8.dp)) {
-                Text(item.title, color = BrasaText, fontSize = if (compact) 14.sp else 17.sp, lineHeight = if (compact) 17.sp else 20.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(item.title, modifier = if (focused) Modifier.basicMarquee() else Modifier, color = BrasaText, fontSize = if (compact) 14.sp else 17.sp, lineHeight = if (compact) 17.sp else 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(if (compact) 2.dp else 3.dp))
-                Text(metadata(item), color = if (focused) BrasaText else BrasaTextMuted, fontSize = if (compact) 11.sp else 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(listOfNotNull(item.year?.toString(), item.rating?.let { "★ ${String.format(Locale.ROOT, "%.1f", it)}" }).joinToString(" · "), color = BrasaTextMuted, fontSize = if (compact) 12.sp else 13.sp)
+                Text(listOf(item.duration, item.contentRating).filter(String::isNotBlank).joinToString(" · "), color = BrasaTextMuted, fontSize = if (compact) 12.sp else 13.sp, maxLines = 2)
             }
         }
     }
@@ -359,6 +361,7 @@ fun BrasaTextField(
     modifier: Modifier = Modifier,
     placeholder: String = "",
     visualTransformation: VisualTransformation = VisualTransformation.None,
+    onDone: () -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
@@ -372,7 +375,7 @@ fun BrasaTextField(
         singleLine = true,
         readOnly = !editing,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { editing = false; keyboard?.hide() }),
+        keyboardActions = KeyboardActions(onDone = { editing = false; keyboard?.hide(); onDone() }),
         visualTransformation = visualTransformation,
         textStyle = androidx.compose.ui.text.TextStyle(color = BrasaText, fontSize = BrasaType.body, fontWeight = FontWeight.Medium),
         modifier = modifier

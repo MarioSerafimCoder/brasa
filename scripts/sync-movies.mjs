@@ -1,12 +1,12 @@
+import { generateEpisodeThumbnail } from "../server/episode-thumbnail.mjs";
 import { createMovieArtwork } from "../server/sync-movie-artwork.mjs";
 import { createCatalogWriter } from "../server/sync-catalog-writer.mjs";
 import { createMovieScanner } from "../server/sync-movie-scanner.mjs";
 export { parseMovieFileName } from "../server/sync-normalization.mjs";
 import { parseMovieFileName, extractImdbId, createLocalMovieMetadata, assessMovieIdentification, formatRuntime, inferQuality, translateGenres, parseSubtitleLanguages, toWebVtt, hasSubtitleCue, normalizePath, slugify, sanitizeFileName, fileExists } from "../server/sync-normalization.mjs";
-import { findMovieOnOmdb, fetchOmdb, findMovieOnTmdb, fetchTmdb, mergeMovieMetadata, chooseSearchResult } from "../server/sync-metadata-providers.mjs";
+import { findMovieOnOmdb, fetchOmdb, findMovieOnTmdb, findOnTmdb, fetchTmdb, mergeMovieMetadata } from "../server/sync-metadata-providers.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { absoluteLibraryRoots, isProcessableVideo, VIDEO_EXTENSIONS } from "../server/library-config.mjs";
 import { getMediaToolsStatus } from "../server/media-tools.mjs";
@@ -53,8 +53,9 @@ async function main() {
         openSubtitlesKey: getArgValue("--opensubtitles-api-key") || process.env.OPENSUBTITLES_API_KEY
     }));
     reportProviderHealth(providerHealth);
-    if (!seriesOnly) await syncMovies({ providerHealth, retryStore: createMetadataRetryStore(rootDir) });
-    await syncSeries({ providerHealth });
+    const retryStore = createMetadataRetryStore(rootDir);
+    if (!seriesOnly) await syncMovies({ providerHealth, retryStore });
+    await syncSeries({ providerHealth, retryStore });
 }
 
 async function syncMovies({ providerHealth, retryStore }) {
@@ -137,11 +138,13 @@ async function syncMovies({ providerHealth, retryStore }) {
 
                     let tmdb = null;
                     if (tmdbCredentials.apiKey || tmdbCredentials.readToken) {
-                        try { console.log(`BRasa: consultando TMDb para "${parsed.title}"...`); tmdb = await findMovieOnTmdb({ credentials: tmdbCredentials, title: omdb?.Title || parsed.title, year: omdb?.Year || parsed.year, imdbId: omdb?.imdbID || fileImdbId }); }
+                        try { tmdb = await findMovieOnTmdb({ credentials: tmdbCredentials, title: override.title || parsed.title, candidates: parsed.candidates, year: override.year || omdb?.Year || parsed.year, imdbId: omdb?.imdbID || override.imdbId, tmdbId: override.tmdbId }); }
                         catch (error) { console.log(`BRasa: TMDb indisponivel para "${file.name}" (${error.message}).`); }
                     }
 
-                    const identification = assessMovieIdentification({ omdb, parsed, override, fileImdbId });
+                    const identification = !omdb && tmdb
+                        ? { confidence: "medium", reason: "Metadados confirmados pelo TMDb.", status: "complete" }
+                        : assessMovieIdentification({ omdb, parsed, override, fileImdbId });
                     const metadata = mergeMovieMetadata(omdb || createLocalMovieMetadata(parsed, override, fileImdbId), tmdb, parsed);
                     const canNormalize = Boolean(metadata.Title && metadata.Year && identification.confidence !== "unidentified");
                     const normalizedFile = file.audience === "kids" || !canNormalize ? file.name : await normalizeMovieFileName({
@@ -566,13 +569,19 @@ async function loadOverrides() {
 async function loadAdminOverrides(){try{return JSON.parse(await fs.readFile(path.join(rootDir,"data","admin-overrides.json"),"utf8"));}catch{return {};}}
 
 async function refreshIncompleteMovies({ movies, videoFiles, overrides, adminOverrides, omdbApiKey, tmdbCredentials, retryStore, force = false }) {
-    if (!omdbApiKey && !tmdbCredentials.apiKey && !tmdbCredentials.readToken) return 0;
+    const providersAvailable = omdbApiKey || tmdbCredentials.apiKey || tmdbCredentials.readToken;
     const files = new Map(videoFiles.map((file) => [normalizePath(file.assetPath), file])); let refreshed = 0;
     for (const movie of movies) {
         const file = files.get(normalizePath(movie.video || ""));
-        if (!file || (!force && !needsMetadataRefresh(movie))) continue;
+        if (!file) continue;
+        const missingArtwork = !(await hasArtwork(movie.poster)) || !(await hasArtwork(movie.backdrop));
+        if (!needsMetadataRefresh(movie) && !missingArtwork) continue;
         const mediaKey = getRetryMediaKey(movie);
-        if (!(await retryStore.due(mediaKey, "metadata", { force }))) continue;
+        if (!(await retryStore.due(mediaKey, "metadata", { force: force || Boolean(overrides[file.name]?.tmdbId && !movie.tmdbId) }))) continue;
+        if (!providersAvailable) {
+            if (!isDryRun) await retryStore.fail(mediaKey, "metadata", "Provedores de metadados indisponíveis ou não configurados.");
+            continue;
+        }
         movie.lastMetadataAttemptAt = new Date().toISOString();
         movie.lastMetadataAttemptConfigured = true;
         refreshed++;
@@ -580,18 +589,27 @@ async function refreshIncompleteMovies({ movies, videoFiles, overrides, adminOve
             const parsed = parseMovieFileName(file.name), fileOverride = { ...(overrides[file.name] || {}), ...(movie.imdbId ? { imdbId: movie.imdbId } : {}) };
             console.log(`BRasa: reprocessando metadados de "${movie.title || parsed.title}"...`);
             let omdb = null, tmdb = null;
-            if (omdbApiKey) { console.log(`BRasa: consultando OMDb para "${parsed.title}"...`); omdb = await findMovieOnOmdb({ apiKey: omdbApiKey, parsed, override: fileOverride }); }
-            if (tmdbCredentials.apiKey || tmdbCredentials.readToken) { console.log(`BRasa: consultando TMDb para "${omdb?.Title || parsed.title}"...`); tmdb = await findMovieOnTmdb({ credentials: tmdbCredentials, title: omdb?.Title || parsed.title, year: omdb?.Year || parsed.year || movie.year, imdbId: omdb?.imdbID || movie.imdbId }); }
+            if (omdbApiKey) omdb = await findMovieOnOmdb({ apiKey: omdbApiKey, parsed, override: fileOverride }).catch(() => null);
+            if (tmdbCredentials.apiKey || tmdbCredentials.readToken) tmdb = await findMovieOnTmdb({
+                credentials: tmdbCredentials, title: fileOverride.title || parsed.title,
+                candidates: [...parsed.candidates, movie.title, movie.originalTitle],
+                year: fileOverride.year || omdb?.Year || parsed.year || movie.year,
+                imdbId: omdb?.imdbID || fileOverride.imdbId, tmdbId: fileOverride.tmdbId || movie.tmdbId
+            }).catch(() => null);
             if (!omdb && !tmdb) { await retryStore.fail(mediaKey, "metadata", "Nenhum provedor retornou metadados."); continue; }
             const metadata = mergeMovieMetadata(omdb || createLocalMovieMetadata(parsed, fileOverride, movie.imdbId), tmdb, parsed), artwork = await resolveMovieArtwork({ omdb: metadata, tmdb, fileName: file.name }), manual = adminOverrides[`movie:${movie.id}`]?.fields || {};
             const automatic = { title: metadata.Title || movie.title, originalTitle: metadata.Title || movie.originalTitle, year: Number(String(metadata.Year || movie.year).match(/\d{4}/)?.[0] || 0), duration: formatRuntime(metadata.Runtime) || movie.duration, rating: Number.parseFloat(metadata.imdbRating) || movie.rating, contentRating: metadata.Rated && metadata.Rated !== "N/A" ? metadata.Rated : movie.contentRating, genres: translateGenres(metadata.Genre).length ? translateGenres(metadata.Genre) : movie.genres, overview: metadata.Plot && metadata.Plot !== "N/A" ? metadata.Plot : movie.overview, poster: artwork.poster || movie.poster, backdrop: artwork.backdrop || movie.backdrop, imdbId: metadata.imdbID || movie.imdbId, identificationConfidence: omdb ? "high" : "medium", identificationReason: omdb ? "Metadados confirmados pela OMDb." : "Metadados complementados pelo TMDb." };
             Object.assign(movie, automatic, manual);
+            if (tmdb?.id) movie.tmdbId = tmdb.id;
             movie.metadataStatus = movie.title && movie.year && movie.overview && movie.poster ? "complete" : "incomplete";
             const nextName = file.audience === "kids" ? file.name : await normalizeMovieFileName({ fileName: file.name, title: movie.title, year: movie.year, imdbId: movie.imdbId });
             movie.video = file.audience === "kids" ? file.assetPath : toAssetPath(path.join(moviesDir, nextName));
             movie.lastIndexedAt = new Date().toISOString();
-            if (needsMetadataRefresh(movie)) await retryStore.fail(mediaKey, "metadata", "Metadados ou imagens ainda incompletos.");
-            else await retryStore.success(mediaKey, "metadata");
+            const currentKey = getRetryMediaKey(movie);
+            if (currentKey !== mediaKey) await retryStore.success(mediaKey, "metadata");
+            if (needsMetadataRefresh(movie) || !(await hasArtwork(movie.poster)) || !(await hasArtwork(movie.backdrop))) {
+                await retryStore.fail(currentKey, "metadata", "Metadados ou imagens ainda incompletos.");
+            } else await retryStore.success(currentKey, "metadata");
             console.log(`BRasa: metadados atualizados para "${movie.title}".`);
         } catch (error) { await retryStore.fail(mediaKey, "metadata", error.message); console.log(`BRasa: reprocessamento parcial de "${movie.title}" (${error.message}).`); }
     }
@@ -599,6 +617,18 @@ async function refreshIncompleteMovies({ movies, videoFiles, overrides, adminOve
 }
 
 function getRetryMediaKey(movie) { return movie.imdbId ? `movie:imdb:${movie.imdbId}` : `movie:file:${normalizePath(movie.video || movie.title || movie.id)}`; }
+
+function hasOverview(overview) {
+    const value = String(overview || "").trim();
+    return Boolean(value && !/^(?:N\/A$|s[eé]rie local|Uma nova etapa da hist[oó]ria)/i.test(value));
+}
+
+async function hasArtwork(value) {
+    if (!value) return false;
+    if (/^https?:\/\//i.test(value)) return true;
+    const stat = await fs.stat(path.join(rootDir, value)).catch(() => null);
+    return Boolean(stat?.isFile() && stat.size > 0);
+}
 
 function reportProviderHealth(state) {
     const labels = { omdb: "OMDb", tmdb: "TMDb", openSubtitles: "OpenSubtitles" };
@@ -611,7 +641,7 @@ function reportProviderHealth(state) {
 
 export function needsMetadataRefresh(movie) {
     const raw = /\b(?:web[- .]?dl|2160p|1080p|720p|x26[45]|hevc|hdr|\bdv\b|dual|5[._ ]1)\b/i.test(String(movie.title || ""));
-    return raw || ["low", "unidentified"].includes(movie.identificationConfidence) || movie.metadataStatus === "incomplete" || !movie.imdbId || !movie.poster || !movie.backdrop || !movie.overview;
+    return raw || ["low", "unidentified"].includes(movie.identificationConfidence) || movie.metadataStatus === "incomplete" || (!movie.imdbId && !movie.tmdbId) || !movie.poster || !movie.backdrop || !hasOverview(movie.overview);
 }
 
 function buildMovie({ id, fileName, filePath, audience, addedAt, omdb, parsed, override, poster, identification, file }) {
@@ -648,21 +678,28 @@ function buildMovie({ id, fileName, filePath, audience, addedAt, omdb, parsed, o
 
 function getMovieAudience(movie){ return movie.audience || (movie.kids===true ? "kids" : "general"); }
 
-async function syncSeries({ providerHealth }) {
+async function syncSeries({ providerHealth, retryStore }) {
     try {
         const omdbApiKey = providerHealth.providers.omdb.available ? getArgValue("--api-key") || process.env.OMDB_API_KEY : "";
         const tmdbCredentials = providerHealth.providers.tmdb.available
             ? { apiKey: process.env.TMDB_API_KEY || "", readToken: process.env.TMDB_READ_TOKEN || "" }
             : { apiKey: "", readToken: "" };
         const adminOverrides = await loadAdminOverrides();
+        const seriesOverrides = await loadSeriesOverrides();
         const series = await buildSeriesLibrary();
+        const previous = await loadIndexedSeries();
+        const previousById = new Map(previous.map((item) => [item.id, item]));
         for (const item of series) {
+            restoreSeriesMetadata(item, previousById.get(item.id));
+            const sharedFields = seriesOverrides[item.id] || {};
             const fields = adminOverrides[`series:${item.id}`]?.fields || {};
-            for (const key of ["title", "originalTitle", "imdbId", "tmdbId"]) {
+            for (const key of ["title", "originalTitle", "year", "imdbId", "tmdbId"]) {
+                if (sharedFields[key] !== undefined) item[key] = sharedFields[key];
                 if (fields[key] !== undefined) item[key] = fields[key];
             }
         }
-        const enriched = await hydrateSeriesMetadata(series, { omdbApiKey, tmdbCredentials });
+        const force = forceMetadataRefresh || providerHealth.recovered.some((name) => name === "tmdb" || name === "omdb");
+        const enriched = await hydrateSeriesMetadata(series, { omdbApiKey, tmdbCredentials, retryStore, force });
         for(const item of enriched){const seriesFields=adminOverrides[`series:${item.id}`]?.fields||{};Object.assign(item,seriesFields);for(const season of item.seasons||[])for(const episode of season.episodes||[])Object.assign(episode,seriesFields.audience?{audience:seriesFields.audience}:{},adminOverrides[`episode:${episode.id}`]?.fields||{});}
 
         if (isDryRun) {
@@ -670,7 +707,7 @@ async function syncSeries({ providerHealth }) {
             return;
         }
 
-        await writeSeries(enriched);
+        if (JSON.stringify(previous) !== JSON.stringify(enriched)) await writeSeries(enriched);
         const episodeCount = enriched.reduce((total, item) => total + item.episodeCount, 0);
         console.log(`BRasa: data/series.js atualizado com ${enriched.length} serie(s) e ${episodeCount} episodio(s).`);
     } catch (error) {
@@ -680,7 +717,36 @@ async function syncSeries({ providerHealth }) {
     }
 }
 
-async function hydrateSeriesMetadata(series, { omdbApiKey, tmdbCredentials }) {
+async function loadIndexedSeries() {
+    const content = await fs.readFile(seriesDataFile, "utf8").catch((error) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+    });
+    const match = content.match(/const seriesData = (\[[\s\S]*?\]);/);
+    return match ? JSON.parse(match[1]) : [];
+}
+
+function restoreSeriesMetadata(item, previous) {
+    if (!previous) return;
+    for (const key of ["title", "originalTitle", "year", "imdbId", "tmdbId", "rating", "genres", "contentRating", "overview", "poster", "backdrop"]) {
+        if (previous[key] !== undefined) item[key] = previous[key];
+    }
+    const episodes = new Map((previous.seasons || []).flatMap((season) => season.episodes || []).map((episode) => [episode.id, episode]));
+    for (const episode of item.seasons.flatMap((season) => season.episodes)) {
+        const indexed = episodes.get(episode.id);
+        if (!indexed) continue;
+        for (const key of ["tmdbId", "title", "overview", "durationMinutes", "thumbnail", "backdrop"]) {
+            if (indexed[key] !== undefined) episode[key] = indexed[key];
+        }
+    }
+}
+
+async function loadSeriesOverrides() {
+    try { return JSON.parse(await fs.readFile(path.join(rootDir, "data", "series-identities.json"), "utf8")); }
+    catch { return {}; }
+}
+
+async function hydrateSeriesMetadata(series, { omdbApiKey, tmdbCredentials, retryStore, force }) {
     if (!series.length) return series;
 
     if (!omdbApiKey && !tmdbCredentials.apiKey && !tmdbCredentials.readToken) {
@@ -688,47 +754,51 @@ async function hydrateSeriesMetadata(series, { omdbApiKey, tmdbCredentials }) {
     }
 
     for (const item of series) {
-        try {
-            const omdb = omdbApiKey ? await findSeriesOnOmdb({ apiKey: omdbApiKey, title: item.title, imdbId: item.imdbId }) : null;
-            const tmdb = tmdbCredentials.apiKey || tmdbCredentials.readToken
-                ? await findSeriesOnTmdb({ credentials: tmdbCredentials, title: omdb?.Title || item.title, imdbId: omdb?.imdbID || item.imdbId || "" })
-                : null;
-
-            if (omdb) {
-                const poster = await resolveSeriesPoster(omdb, item);
-                applySeriesMetadata(item, omdb, poster);
+        const mediaKey = `series:${item.id}`;
+        if (await needsSeriesMetadata(item)) {
+            if (await retryStore.due(mediaKey, "metadata", { force })) {
+                try {
+                    const titles = seriesLookupTitles(item);
+                    const tmdb = tmdbCredentials.apiKey || tmdbCredentials.readToken
+                        ? await findOnTmdb({ media: "tv", credentials: tmdbCredentials, titles, year: item.year || /\((\d{4})\)$/.exec(item.title)?.[1], imdbId: item.imdbId, tmdbId: item.tmdbId }).catch(() => null)
+                        : null;
+                    if (tmdb) await applyTmdbSeriesMetadata(item, tmdb, tmdbCredentials);
+                    if (omdbApiKey && (!hasOverview(item.overview) || !(await hasArtwork(item.poster)))) {
+                        const omdb = await findSeriesOnOmdb({ apiKey: omdbApiKey, titles: tmdb ? [] : titles, imdbId: item.imdbId }).catch(() => null);
+                        if (omdb) {
+                            const poster = await resolveSeriesPoster(omdb, item).catch(() => "");
+                            applySeriesMetadata(item, omdb, poster);
+                        }
+                    }
+                    if (tmdb) console.log(`BRasa: metadados atualizados para a série "${item.title}".`);
+                } catch (error) {
+                    console.log(`BRasa: atualização parcial da série "${item.title}" (${error.message}).`);
+                }
+                if (!isDryRun) {
+                    if (await needsSeriesMetadata(item)) await retryStore.fail(mediaKey, "metadata", "Capas, sinopses ou metadados de episódios ainda incompletos.");
+                    else await retryStore.success(mediaKey, "metadata");
+                }
             }
-
-            if (tmdb) {
-                await applyTmdbSeriesMetadata(item, tmdb, tmdbCredentials);
-                console.log(`BRasa: episodios e miniaturas atualizados para "${item.title}".`);
-            } else {
-                console.log(`BRasa: metadados de episodios nao encontrados para "${item.title}"; usando os arquivos locais.`);
-            }
-
-            await ensureLocalEpisodeMetadata(item);
-        } catch (error) {
-            console.log(`BRasa: atualizacao parcial da serie "${item.title}". ${error.message}`);
-            await ensureLocalEpisodeMetadata(item);
+        } else if (!isDryRun) {
+            await retryStore.success(mediaKey, "metadata");
         }
+        await ensureLocalEpisodeMetadata(item);
     }
 
     return series;
 }
 
-async function findSeriesOnTmdb({ credentials, title, imdbId }) {
-    let result = null;
-    if (imdbId) {
-        const found = await fetchTmdb(`/find/${encodeURIComponent(imdbId)}`, { external_source: "imdb_id", language: "pt-BR" }, credentials);
-        result = found.tv_results?.[0] || null;
-    }
-    if (!result && title) {
-        const found = await fetchTmdb("/search/tv", { query: title, language: "pt-BR", include_adult: "false" }, credentials);
-        result = found.results?.[0] || null;
-    }
-    if (!result?.id) return null;
-    const details = await fetchTmdb(`/tv/${result.id}`, { language: "pt-BR", append_to_response: "external_ids" }, credentials);
-    return { ...result, ...details };
+async function needsSeriesMetadata(item) {
+    return !hasOverview(item.overview) || !(await hasArtwork(item.poster)) || !(await hasArtwork(item.backdrop)) ||
+        item.seasons.some((season) => season.episodes.some((episode) => !episode.tmdbId || !hasOverview(episode.overview)));
+}
+
+function seriesLookupTitles(item) {
+    const titles = [item.title, item.originalTitle].filter(Boolean).map((title) => title.replace(/\s*\(\d{4}\)\s*$/, ""));
+    const prefixes = item.seasons.flatMap((season) => season.episodes).map((episode) =>
+        path.basename(episode.video).match(/^(.+?)[ ._-]+(?:[st]\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3})\b/i)?.[1]?.replace(/[._]+/g, " ").trim()
+    ).filter(Boolean);
+    return [...new Set([...titles, ...prefixes])];
 }
 
 async function applyTmdbSeriesMetadata(item, tmdb, credentials) {
@@ -740,12 +810,12 @@ async function applyTmdbSeriesMetadata(item, tmdb, credentials) {
     item.rating = Number(tmdb.vote_average) || Number(item.rating) || null;
     item.genres = (tmdb.genres || []).map((genre) => genre.name).filter(Boolean);
     item.overview = tmdb.overview || item.overview;
-    if (tmdb.poster_path) item.poster = await downloadTmdbImage(tmdb.poster_path, "poster", item.title, item.year) || item.poster;
-    if (tmdb.backdrop_path) item.backdrop = await downloadTmdbImage(tmdb.backdrop_path, "backdrop", item.title, item.year) || item.backdrop;
+    if (tmdb.poster_path) item.poster = await downloadTmdbImage(tmdb.poster_path, "poster", item.title, item.year).catch(() => "") || item.poster;
+    if (tmdb.backdrop_path) item.backdrop = await downloadTmdbImage(tmdb.backdrop_path, "backdrop", item.title, item.year).catch(() => "") || item.backdrop;
 
     for (const season of item.seasons || []) {
         const seasonPt = await fetchTmdb(`/tv/${tmdb.id}/season/${season.seasonNumber}`, { language: "pt-BR" }, credentials).catch(() => null);
-        const needsEnglish = !seasonPt || (seasonPt.episodes || []).some((episode) => !episode.overview);
+        const needsEnglish = season.episodes.some((episode) => !seasonPt?.episodes?.some((candidate) => candidate.episode_number === episode.episodeNumber && hasOverview(candidate.overview)));
         const seasonEn = needsEnglish
             ? await fetchTmdb(`/tv/${tmdb.id}/season/${season.seasonNumber}`, { language: "en-US" }, credentials).catch(() => null)
             : null;
@@ -758,11 +828,11 @@ async function applyTmdbSeriesMetadata(item, tmdb, credentials) {
 
             episode.tmdbId = metadata.id;
             episode.title = matchPt?.name || matchEn?.name || episode.title;
-            episode.overview = conciseEpisodeOverview(matchPt?.overview || matchEn?.overview, episode.title);
+            if (hasOverview(matchPt?.overview || matchEn?.overview)) episode.overview = conciseEpisodeOverview(matchPt?.overview || matchEn?.overview);
             episode.durationMinutes = Number(metadata.runtime) || episode.durationMinutes || 0;
             if (metadata.still_path) {
-                const target = episodeThumbnailPath(item, episode);
-                const downloaded = await downloadEpisodeThumbnail(metadata.still_path, target);
+                const target = episodeThumbnailPath(item, episode, metadata.id);
+                const downloaded = await downloadEpisodeThumbnail(metadata.still_path, target).catch(() => "");
                 if (downloaded) {
                     episode.thumbnail = downloaded;
                     episode.backdrop = downloaded;
@@ -772,22 +842,23 @@ async function applyTmdbSeriesMetadata(item, tmdb, credentials) {
     }
 }
 
-function conciseEpisodeOverview(value, title) {
+function conciseEpisodeOverview(value) {
     const text = String(value || "").replace(/\s+/g, " ").trim();
-    if (!text) return `Uma nova etapa da história se desenvolve em “${title}”, sem revelar os momentos decisivos do episódio.`;
+    if (!text) return "";
     const firstSentence = text.match(/^.{40,240}?[.!?](?:\s|$)/)?.[0]?.trim() || text.slice(0, 237).trim().replace(/[,;:]?$/, "…");
     return firstSentence.length <= 240 ? firstSentence : `${firstSentence.slice(0, 237).trim()}…`;
 }
 
-function episodeThumbnailPath(item, episode) {
-    return `assets/episode-thumbnails/${slugify(`${item.id}-s${episode.seasonNumber}-e${episode.episodeNumber}`)}.jpg`;
+function episodeThumbnailPath(item, episode, tmdbId) {
+    const source = tmdbId ? `tmdb-${tmdbId}` : "scene-v2";
+    return `assets/episode-thumbnails/${slugify(`${item.id}-s${episode.seasonNumber}-e${episode.episodeNumber}-${source}`)}.jpg`;
 }
 
 async function downloadEpisodeThumbnail(stillPath, relativePath) {
     const absolutePath = path.join(rootDir, relativePath);
     if (await fileExists(absolutePath)) return relativePath;
     if (isDryRun) return relativePath;
-    const response = await fetch(`https://image.tmdb.org/t/p/w780${stillPath}`);
+    const response = await fetch(`https://image.tmdb.org/t/p/w780${stillPath}`, { signal: AbortSignal.timeout(10_000) });
     const mime = response.headers.get("content-type") || "";
     if (!response.ok || !mime.startsWith("image/")) return "";
     await fs.mkdir(episodeThumbnailsDir, { recursive: true });
@@ -798,9 +869,9 @@ async function downloadEpisodeThumbnail(stillPath, relativePath) {
 async function ensureLocalEpisodeMetadata(item) {
     for (const season of item.seasons || []) {
         for (const episode of season.episodes || []) {
-            episode.overview = conciseEpisodeOverview(episode.overview, episode.title);
+            if (!hasOverview(episode.overview)) episode.overview = "";
             const expected = episodeThumbnailPath(item, episode);
-            const current = episode.thumbnail && await fileExists(path.join(rootDir, episode.thumbnail)) ? episode.thumbnail : "";
+            const current = await hasArtwork(episode.thumbnail) ? episode.thumbnail : await hasArtwork(expected) ? expected : "";
             episode.thumbnail = current || await extractEpisodeThumbnail(episode, expected);
             episode.backdrop = episode.thumbnail || episode.backdrop || item.backdrop || "";
         }
@@ -812,65 +883,34 @@ async function extractEpisodeThumbnail(episode, relativePath) {
     mediaToolsPromise ||= getMediaToolsStatus(rootDir);
     const tools = await mediaToolsPromise;
     if (!tools.ffmpegAvailable || !episode.video) return "";
-    const input = path.resolve(rootDir, episode.video);
-    const output = path.join(rootDir, relativePath);
-    await fs.mkdir(path.dirname(output), { recursive: true });
-    const ok = await runTool(tools.ffmpegPath, [
-        "-y", "-ss", "45", "-i", input, "-frames:v", "1",
-        "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
-        "-q:v", "3", output
-    ]);
-    return ok ? relativePath : "";
+    return generateEpisodeThumbnail({ rootDir, episode, relativePath, ffmpegPath: tools.ffmpegPath, ffprobePath: tools.ffprobePath });
 }
 
-function runTool(command, commandArgs) {
-    return new Promise((resolve) => {
-        const child = spawn(command, commandArgs, { windowsHide: true, shell: false, stdio: "ignore" });
-        child.on("error", () => resolve(false));
-        child.on("close", (code) => resolve(code === 0));
-    });
-}
 
-async function findSeriesOnOmdb({ apiKey, title, imdbId = "" }) {
+async function findSeriesOnOmdb({ apiKey, titles, imdbId = "" }) {
     if (imdbId) {
         const identified = await fetchOmdb(apiKey, {
             i: imdbId,
             plot: "full"
         });
         if (identified?.Type === "series") return identified;
+        return null;
     }
 
-    const direct = await fetchOmdb(apiKey, {
-        t: title,
-        type: "series",
-        plot: "full"
-    });
-
-    if (direct?.Type === "series") return direct;
-
-    const search = await fetchOmdb(apiKey, {
-        s: title,
-        type: "series"
-    });
-
-    const best = chooseSearchResult(search?.Search || []);
-    if (!best?.imdbID) return null;
-
-    const resolved = await fetchOmdb(apiKey, {
-        i: best.imdbID,
-        plot: "full"
-    });
-    return resolved?.Type === "series" ? resolved : null;
+    for (const title of titles) {
+        const direct = await fetchOmdb(apiKey, { t: title, type: "series", plot: "full" });
+        if (direct?.Type === "series" && slugify(direct.Title) === slugify(title)) return direct;
+    }
+    return null;
 }
 
 function applySeriesMetadata(item, omdb, poster) {
-    item.title = omdb.Title && omdb.Title !== "N/A" ? omdb.Title : item.title;
-    item.originalTitle = omdb.Title && omdb.Title !== "N/A" ? omdb.Title : item.title;
-    item.year = Number(String(omdb.Year || "").match(/\d{4}/)?.[0]) || Number(item.year) || null;
-    item.rating = Number.parseFloat(omdb.imdbRating) || Number(item.rating) || null;
+    item.originalTitle ||= omdb.Title && omdb.Title !== "N/A" ? omdb.Title : item.title;
+    item.year ||= Number(String(omdb.Year || "").match(/\d{4}/)?.[0]) || null;
+    item.rating ||= Number.parseFloat(omdb.imdbRating) || null;
     item.contentRating = omdb.Rated && omdb.Rated !== "N/A" ? omdb.Rated : item.contentRating;
-    item.genres = translateGenres(omdb.Genre);
-    item.overview = omdb.Plot && omdb.Plot !== "N/A" ? omdb.Plot : item.overview;
+    if (!item.genres.length) item.genres = translateGenres(omdb.Genre);
+    if (!hasOverview(item.overview) && hasOverview(omdb.Plot)) item.overview = omdb.Plot;
     item.poster = poster || item.poster;
     item.imdbId = omdb.imdbID || "";
 }
@@ -886,8 +926,8 @@ async function resolveSeriesPoster(omdb, item) {
     if (await fileExists(absolutePath)) return relativePath;
     if (isDryRun) return relativePath;
 
-    const response = await fetch(omdb.Poster);
-    if (!response.ok) {
+    const response = await fetch(omdb.Poster, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) {
         console.log(`BRasa: nao consegui baixar poster de serie "${item.title}".`);
         return "";
     }
@@ -918,10 +958,10 @@ async function buildSeriesLibrary() {
                     kids: source.kids,
                     audience: source.kids ? "kids" : "general",
                     genres: [],
-                    contentRating: source.kids ? "Livre" : "",
+                    contentRating: "",
                     poster: "",
                     backdrop: "",
-                    overview: "Serie local adicionada a biblioteca do BRasa.",
+                    overview: "",
                     addedAt: parsed.addedAt,
                     seasons: []
                 });

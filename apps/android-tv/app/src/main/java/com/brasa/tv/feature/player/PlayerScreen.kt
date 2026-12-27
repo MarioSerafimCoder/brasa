@@ -44,6 +44,7 @@ import com.brasa.tv.core.playback.PlaybackDiagnosticsRecorder
 import com.brasa.tv.core.playback.PlaybackEvent
 import com.brasa.tv.core.playback.PlaybackRecovery
 import com.brasa.tv.core.playback.PlaybackTimeline
+import com.brasa.tv.core.playback.PlaybackEndPolicy
 import com.brasa.tv.core.playback.SeekPolicy
 import com.brasa.tv.core.playback.SeekThumbnailLoader
 import com.brasa.tv.data.storage.AppSettings
@@ -71,14 +72,18 @@ fun PlayerScreen(
     }
     val info = state.playback
     val recovery = remember(info?.mediaKey) { PlaybackRecovery() }
-    val settings by container.settings.values.collectAsState(initial = AppSettings())
+    val localSettings by container.settings.values.collectAsState(initial = AppSettings())
+    val settings = if (state.profile?.kind == "kids" || info?.kids == true) localSettings.copy(
+        autoplayNext = info?.autoplayAllowed == true && state.profile?.kidsPolicy?.autoplayNext == true,
+        audioLanguage = info?.preferredAudioLanguage.orEmpty().ifBlank { localSettings.audioLanguage },
+    ) else localSettings
     val diagnostics =
         remember(info?.mediaKey, state.profile?.id, settings.serverBaseUrl) {
             val mediaKey = info?.mediaKey
             val profileId = state.profile?.id
             if (mediaKey == null || profileId == null || settings.serverBaseUrl.isBlank()) null
             else
-                PlaybackDiagnosticsRecorder(mediaKey) { batch ->
+                PlaybackDiagnosticsRecorder(mediaKey, requestedAt = state.playbackRequestedAt) { batch ->
                     container.api.sendPlaybackEvents(settings.serverBaseUrl, profileId, batch)
                 }
         }
@@ -107,17 +112,9 @@ fun PlayerScreen(
             "${info.mediaKey}|${info.playbackMode}|${info.playbackRevision}|${info.playbackUrl}"
         key(identity) {
             val selected = state.playbackItem
-            val related =
-                state.catalog
-                    ?.let { catalog ->
-                        (catalog.movies + catalog.series)
-                            .filter {
-                                it.mediaKey != selected?.mediaKey &&
-                                    it.genres.any(selected?.genres.orEmpty()::contains)
-                            }
-                            .take(2)
-                    }
-                    .orEmpty()
+            val related = remember(selected, state.catalog) {
+                PlaybackEndPolicy.recommendations(selected, state.catalog?.movies.orEmpty())
+            }
             val seriesTitle =
                 state.catalog
                     ?.series
@@ -146,6 +143,7 @@ fun PlayerScreen(
                 onNext,
                 onSignal,
                 onBack,
+                state.profile?.id?.takeIf { state.profile?.kind == "adult" && state.server?.capabilities?.introEditing == true },
             )
         }
     }
@@ -170,6 +168,7 @@ private fun PlayerContent(
     onNext: (CatalogItem) -> Unit,
     onSignal: (String, Boolean) -> Unit,
     onBack: () -> Unit,
+    introProfileId: String?,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var appForeground by remember {
@@ -218,31 +217,7 @@ private fun PlayerContent(
         }
     }
     var ended by controls.ended
-    var autoNextSeconds by controls.autoNextSeconds
     var autoNextCancelled by controls.autoNextCancelled
-    val endFocus = controls.endFocus
-    LaunchedEffect(
-        ended,
-        settings.autoplayNext,
-        autoNextCancelled,
-        info.nextEpisode?.mediaKey,
-        appForeground,
-    ) {
-        if (
-            !appForeground ||
-                !ended ||
-                !settings.autoplayNext ||
-                autoNextCancelled ||
-                info.nextEpisode == null
-        )
-            return@LaunchedEffect
-        runCatching { endFocus.requestFocus() }
-        while (autoNextSeconds > 0) {
-            delay(1_000)
-            autoNextSeconds--
-        }
-        if (!autoNextCancelled) onNext(info.nextEpisode)
-    }
     var controlsVisible by controls.controlsVisible
     var interaction by controls.interaction
     var position by controls.position
@@ -256,6 +231,42 @@ private fun PlayerContent(
     var trackDialogType by controls.trackDialogType
     var technicalInfoVisible by controls.technicalInfoVisible
     val infoFocus = controls.infoFocus
+    var kidsBlocked by remember(player) { mutableStateOf("") }
+    DisposableEffect(player, info.kids) {
+        val guard = object : androidx.media3.common.Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (info.kids && playWhenReady && kidsBlocked.isNotBlank()) {
+                    player.pause()
+                    controls.centerNotice.value = kidsBlocked
+                    controls.controlsVisible.value = true
+                }
+            }
+        }
+        if (info.kids) player.addListener(guard)
+        onDispose { if (info.kids) player.removeListener(guard) }
+    }
+    LaunchedEffect(player, info.kids, info.mediaKey, settings.selectedProfileId) {
+        if (!info.kids) return@LaunchedEffect
+        while (true) {
+            val previous = kidsBlocked
+            kidsBlocked = try {
+                container.api.checkKidsLimit(serverBaseUrl, settings.selectedProfileId, info.mediaKey)
+                ""
+            } catch (failure: com.brasa.tv.core.network.BrasaApiException) {
+                failure.message
+            } catch (failure: java.io.IOException) {
+                "Conexão indisponível. Tente novamente."
+            }
+            if (kidsBlocked.isNotBlank()) {
+                player.pause()
+                controls.centerNotice.value = kidsBlocked
+                controls.controlsVisible.value = true
+            } else if (previous.isNotBlank() && controls.centerNotice.value == previous) {
+                controls.centerNotice.value = ""
+            }
+            kotlinx.coroutines.delay(8_000)
+        }
+    }
     var restoreInfoFocus by controls.restoreInfoFocus
     LaunchedEffect(technicalInfoVisible, restoreInfoFocus) {
         if (!technicalInfoVisible && restoreInfoFocus) {
@@ -322,10 +333,18 @@ private fun PlayerContent(
         saveAt(current, completed)
     }
     fun exit() {
-        save()
+        save(ended)
         player.pause()
         onBack()
     }
+    fun playNext(item: CatalogItem) {
+        if (controls.nextRequested.value) return
+        controls.nextRequested.value = true
+        save(ended)
+        player.pause()
+        onNext(item)
+    }
+    PlayerEndEffects(info, settings, controls, appForeground, loadError.isBlank(), ::playNext)
     fun revealControls() {
         controlsVisible = true
         interaction++
@@ -335,9 +354,10 @@ private fun PlayerContent(
         recovery: Boolean = false,
         adaptive: Boolean = false,
         forceConversion: Boolean = recovery || adaptive,
+        reason: String = if (adaptive) "network" else "recovery",
     ) {
         if (recoveryRequested) return
-        if (recovery || adaptive) diagnostics?.conversion(if (adaptive) "network" else "recovery")
+        if (recovery || adaptive) diagnostics?.conversion(reason)
         else
             diagnostics?.record(
                 PlaybackEvent(
@@ -385,9 +405,15 @@ private fun PlayerContent(
     }
 
     BackHandler {
-        if (technicalInfoVisible) {
+        if (ended && settings.autoplayNext && info.nextEpisode != null && !autoNextCancelled) {
+            autoNextCancelled = true
+        } else if (controls.creditsVisible.value) {
+            controls.creditsDismissed.value = true
+        } else if (technicalInfoVisible) {
             technicalInfoVisible = false
             restoreInfoFocus = true
+        } else if (controlsVisible) {
+            controlsVisible = false
         } else exit()
     }
     PlayerLifecycleEffect(
@@ -423,11 +449,12 @@ private fun PlayerContent(
                     player,
                     info,
                     recorder,
-                    onAdaptiveFallback = {
-                        requestRemoteSeek(
+                    onAdaptiveFallback = { reason ->
+                        if (appForeground && !ended) requestRemoteSeek(
                             PlaybackTimeline.absolutePosition(info, player.currentPosition),
                             recovery = true,
                             adaptive = true,
+                            reason = reason,
                         )
                     },
                     onQuality = { actualHeight = it },
@@ -460,10 +487,10 @@ private fun PlayerContent(
             retryPlayback,
             onConnectionProblem,
         )
-    PlayerSessionEffect(player, container.playback, listener) {
+    PlayerSessionEffect(player, container.playback, listener, controls) {
         pendingRetry?.cancel()
         pendingRetry = null
-        save()
+        save(ended)
         ended
     }
     LaunchedEffect(player) {
@@ -474,10 +501,12 @@ private fun PlayerContent(
                 Log.d(TAG, "Buffer ${info.mediaKey}: ${player.totalBufferedDuration}ms")
         }
     }
-    PlayerControlsEffects(player, info, controls, seek, appForeground, ::revealControls)
+    var editedMarkers by remember(info.mediaKey, info.markers) { mutableStateOf(info.markers) }
+    val displayedInfo = info.copy(markers = editedMarkers)
+    PlayerControlsEffects(player, displayedInfo, controls, seek, appForeground, ::revealControls)
 
     PlayerOverlay(
-        info,
+        displayedInfo,
         selected,
         seriesTitle,
         related,
@@ -490,6 +519,8 @@ private fun PlayerContent(
         seekThumbnail,
         progressStatus,
         sessionState.error,
+        introProfileId,
+        { editedMarkers = it },
         PlayerOverlayActions(
             ::seekBy,
             ::seekToPosition,
@@ -497,7 +528,7 @@ private fun PlayerContent(
             ::exit,
             retryPlayback,
             ::revealControls,
-            onNext,
+            ::playNext,
             onSignal,
         ),
     )

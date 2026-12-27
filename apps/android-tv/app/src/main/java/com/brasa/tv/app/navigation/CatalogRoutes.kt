@@ -1,6 +1,11 @@
 package com.brasa.tv.app.navigation
 
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import com.brasa.tv.core.model.playableItem
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.*
@@ -23,14 +28,30 @@ internal fun NavGraphBuilder.catalogRoutes(
     updateVm: UpdateViewModel,
     updateStateRef: State<UpdateUiState>,
 ) {
+    fun openCatalogItem(item: com.brasa.tv.core.model.CatalogItem) {
+        if (item.type == "kids-group") vm.openKidsGroup(item) { nav.navigate(Routes.Catalog) }
+        else {
+            vm.select(item)
+            nav.navigate(Routes.Details)
+        }
+    }
     composable(Routes.Home) {
         val state by stateRef
         val updateState by updateStateRef
         LaunchedEffect(state.profile?.id) {
             if (!state.previewMode && state.profile != null) {
                 vm.loadHome()
-                vm.loadCatalog()
                 if (updateState === UpdateUiState.Idle) updateVm.check(false)
+            }
+        }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(lifecycle, state.profile?.id, state.previewMode) {
+            if (state.profile == null || state.previewMode) return@LaunchedEffect
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    delay(90_000)
+                    vm.refreshHome()
+                }
             }
         }
         LaunchedEffect(updateState) {
@@ -43,10 +64,7 @@ internal fun NavGraphBuilder.catalogRoutes(
         }
         HomeScreen(
             state,
-            onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
-            },
+            onItem = ::openCatalogItem,
             onPlay = { item -> vm.loadPlayback(item) { nav.navigate(Routes.Player) } },
             onPrefetch = vm::prefetchPlaybackMetadata,
             onSearch = { nav.navigate(Routes.Search) },
@@ -55,109 +73,112 @@ internal fun NavGraphBuilder.catalogRoutes(
             onCollections = { nav.navigate(Routes.Collections) },
             onMyList = { nav.navigate(Routes.MyList) },
             onProfiles = { if (!state.previewMode) nav.navigate(Routes.Profiles) },
-            onSettings = { if (!state.previewMode) nav.navigate(Routes.Settings) },
+            onSettings = { if (!state.previewMode && state.profile?.kind != "kids") nav.navigate(Routes.Settings) },
             onSeeMore = {
-                vm.selectRow(it)
+                vm.openHomeRow(it)
                 nav.navigate(Routes.Catalog)
             },
             onRefresh = vm::refreshHome,
+            onSurprise = { vm.kidsSurprise { nav.navigate(Routes.Details) } },
         )
     }
     composable(Routes.Catalog) {
         val state by stateRef
         CatalogScreen(
             state,
+            onLoadMore = vm::loadMoreHomeRow,
             onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
+                if (state.selectedRow?.type == "new-episodes") {
+                    vm.loadPlayback(it.playableItem()) { nav.navigate(Routes.Player) }
+                } else {
+                    vm.select(it)
+                    nav.navigate(Routes.Details)
+                }
             },
             onBack = { nav.popBackStack() },
         )
     }
     composable(Routes.Movies) {
         val state by stateRef
+        LaunchedEffect(state.profile?.id) { vm.loadCatalog() }
         LibraryScreen(
             state,
             "movie",
-            onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
-            },
+            onItem = ::openCatalogItem,
             onHome = { nav.navigate(Routes.Home) { popUpTo(Routes.Home) } },
             onMovies = {},
             onSeries = { nav.navigate(Routes.Series) },
             onCollections = { nav.navigate(Routes.Collections) },
             onSearch = { nav.navigate(Routes.Search) },
             onProfiles = { nav.navigate(Routes.Profiles) },
+            onSettings = { if (state.profile?.kind != "kids") nav.navigate(Routes.Settings) },
             onMyList = { nav.navigate(Routes.MyList) },
             onRefresh = vm::refreshCatalog,
         )
     }
     composable(Routes.Series) {
         val state by stateRef
+        LaunchedEffect(state.profile?.id) { vm.loadCatalog() }
         LibraryScreen(
             state,
             "series",
-            onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
-            },
+            onItem = ::openCatalogItem,
             onHome = { nav.navigate(Routes.Home) { popUpTo(Routes.Home) } },
             onMovies = { nav.navigate(Routes.Movies) },
             onSeries = {},
             onCollections = { nav.navigate(Routes.Collections) },
             onSearch = { nav.navigate(Routes.Search) },
             onProfiles = { nav.navigate(Routes.Profiles) },
+            onSettings = { if (state.profile?.kind != "kids") nav.navigate(Routes.Settings) },
             onMyList = { nav.navigate(Routes.MyList) },
             onRefresh = vm::refreshCatalog,
         )
     }
     composable(Routes.MyList) {
         val state by stateRef
+        LaunchedEffect(state.profile?.id) { vm.loadCatalog() }
         LibraryScreen(
             state,
             "favorites",
-            onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
-            },
+            onItem = ::openCatalogItem,
             onHome = { nav.navigate(Routes.Home) { popUpTo(Routes.Home) } },
             onMovies = { nav.navigate(Routes.Movies) },
             onSeries = { nav.navigate(Routes.Series) },
             onCollections = { nav.navigate(Routes.Collections) },
             onSearch = { nav.navigate(Routes.Search) },
             onProfiles = { nav.navigate(Routes.Profiles) },
+            onSettings = { if (state.profile?.kind != "kids") nav.navigate(Routes.Settings) },
             onMyList = {},
             onRefresh = vm::refreshCatalog,
         )
     }
     composable(Routes.Collections) {
         val state by stateRef
+        LaunchedEffect(state.profile?.id) { vm.loadCatalog() }
         CollectionsScreen(
             state,
-            onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
-            },
+            onItem = ::openCatalogItem,
             onHome = { nav.navigate(Routes.Home) { popUpTo(Routes.Home) } },
             onMovies = { nav.navigate(Routes.Movies) },
             onSeries = { nav.navigate(Routes.Series) },
             onSearch = { nav.navigate(Routes.Search) },
             onProfiles = { nav.navigate(Routes.Profiles) },
+            onSettings = { if (state.profile?.kind != "kids") nav.navigate(Routes.Settings) },
             onMyList = { nav.navigate(Routes.MyList) },
             onRefresh = vm::refreshCatalog,
         )
     }
     composable(Routes.Search) {
         val state by stateRef
+        DisposableEffect(Unit) { onDispose { vm.cancelSearch() } }
         SearchScreen(
             state,
             container.settings,
+            onProfiles = { nav.navigate(Routes.Profiles) },
+            onSettings = { if (state.profile?.kind != "kids") nav.navigate(Routes.Settings) },
             onSearch = vm::search,
-            onItem = {
-                vm.select(it)
-                nav.navigate(Routes.Details)
-            },
+            onLoadMore = vm::loadMoreSearch,
+            onItem = ::openCatalogItem,
             onMovies = { nav.navigate(Routes.Movies) },
             onSeries = { nav.navigate(Routes.Series) },
             onCollections = { nav.navigate(Routes.Collections) },

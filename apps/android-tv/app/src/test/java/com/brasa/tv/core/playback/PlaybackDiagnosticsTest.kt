@@ -6,6 +6,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackDiagnosticsTest {
+    @Test fun repeatedShortStallsTriggerOnlyOneRecovery() {
+        val policy = AdaptiveFallbackPolicy()
+        repeat(3) { assertFalse(policy.onInterruption(10_000L * it, 332, true)) }
+        assertTrue(policy.onInterruption(40_000, 332, true))
+        assertFalse(policy.onInterruption(50_000, 2_000, true))
+    }
+    @Test fun briefIsolatedAndExpiredStallsDoNotReduceQuality() {
+        val policy = AdaptiveFallbackPolicy()
+        repeat(10) { assertFalse(policy.onInterruption(1_000L * it, 175, true)) }
+        repeat(4) { assertFalse(policy.onInterruption(130_000L * it, 332, true)) }
+    }
+    @Test fun repeatedDecoderDropsShareOneRecoveryBudgetWithNetwork() {
+        val policy = AdaptiveFallbackPolicy()
+        assertFalse(policy.onDroppedFrames(1_000, 50, false))
+        assertFalse(policy.onDroppedFrames(10_000, 50, true))
+        assertTrue(policy.onDroppedFrames(20_000, 25, true))
+        assertFalse(policy.onDroppedFrames(30_000, 50, true))
+        repeat(5) { assertFalse(policy.onInterruption(40_000L + it, 2_000, true)) }
+    }
     @Test fun adaptiveRecoveryRequiresTwoSubstantialRecentInterruptions() {
         val policy = AdaptiveFallbackPolicy()
         assertFalse(policy.onInterruption(10_000, 200, true))

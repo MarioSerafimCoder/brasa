@@ -25,15 +25,27 @@ export function createPlaybackMarkerStore(rootDir) {
         try { return JSON.parse(await fs.readFile(file, "utf8")); }
         catch (error) { if (error.code === "ENOENT") return {}; throw error; }
     }
-    async function get(mediaKey, probe = {}) {
+    async function get(mediaKey, probe = {}, seasonKey = "") {
         await queue.catch(() => {});
-        const record = (await read())[mediaKey];
+        const state = await read();
+        const record = state[mediaKey];
         const valid = record && sameFingerprint(record.fingerprint, probe.fingerprint);
+        const markers = valid ? record.markers : (probe.chapterMarkers || []);
+        const template = seasonKey && state[seasonKey];
+        const intro = template?.intro;
+        const canApply = !valid && intro && !markers.some((marker) => marker.kind === "intro" || marker.startMs < intro.endMs)
+            && intro.endMs <= Math.round(Number(probe.duration || 0) * 1000);
         return {
             durationMs: Math.round(Number(probe.duration || 0) * 1000),
             mode: valid ? "manual" : "automatic", stale: Boolean(record && !valid),
-            markers: valid ? record.markers : probe.chapterMarkers || [],
+            markers: canApply ? [intro, ...markers] : markers,
         };
+    }
+    async function write(state) {
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        const temp = `${file}.${process.pid}.tmp`;
+        await fs.writeFile(temp, JSON.stringify(state, null, 2) + "\n");
+        await fs.rename(temp, file);
     }
     function save(mediaKey, markers, probe) {
         if (!/^(movie|episode):[^/\\]{1,200}$/.test(mediaKey)) throw new ValidationError("Mídia inválida.");
@@ -43,15 +55,34 @@ export function createPlaybackMarkerStore(rootDir) {
             const state = await read();
             if (validated === null) delete state[mediaKey];
             else state[mediaKey] = { markers: validated, fingerprint: probe.fingerprint, updatedAt: new Date().toISOString() };
-            await fs.mkdir(path.dirname(file), { recursive: true });
-            const temp = `${file}.${process.pid}.tmp`;
-            await fs.writeFile(temp, JSON.stringify(state, null, 2) + "\n");
-            await fs.rename(temp, file);
+            await write(state);
         });
         queue = task;
         return task.then(() => get(mediaKey, probe));
     }
-    return { get, save };
+    function saveIntro(mediaKey, intro, probe, seasonKey = "") {
+        if (!/^episode:[^/\\]{1,200}$/.test(mediaKey) || !probe?.fingerprint) {
+            throw new ValidationError("Analise o episódio antes de salvar a abertura.");
+        }
+        const task = queue.catch(() => {}).then(async () => {
+            const state = await read();
+            const previous = state[mediaKey];
+            const existing = sameFingerprint(previous?.fingerprint, probe.fingerprint)
+                ? previous.markers : (probe.chapterMarkers || []);
+            const credits = existing.find((marker) => marker.kind === "credits");
+            const markers = validatePlaybackMarkers(
+                [intro, ...(credits ? [credits] : [])], Math.round(probe.duration * 1000),
+            ).map((marker) => marker.kind === "credits" ? credits : marker);
+            const updatedAt = new Date().toISOString();
+            state[mediaKey] = { markers, fingerprint: probe.fingerprint, updatedAt };
+            if (seasonKey) state[seasonKey] = { intro: markers.find((marker) => marker.kind === "intro"), updatedAt };
+            await write(state);
+            return markers;
+        });
+        queue = task;
+        return task;
+    }
+    return { get, save, saveIntro };
 }
 
 export function sameFingerprint(a, b) {

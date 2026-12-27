@@ -51,6 +51,7 @@ class DetailsPlaybackReturnTest {
         compose.onNodeWithText("Voltar do player").performClick()
         compose.onNodeWithText("Episódios da temporada 02").assertExists()
         compose.onNodeWithText("S2 E8").assertIsDisplayed().assertIsFocused()
+        compose.onNodeWithText("Voltar", substring = false).assertIsDisplayed()
     }
     @Test fun nextEpisodeAndOtherTitlesDoNotReplaceDetails() {
         val origin=series()
@@ -63,6 +64,20 @@ class DetailsPlaybackReturnTest {
         val other=state.beginPlayback(CatalogItem(mediaKey="movie:other"))
         assertEquals(origin.mediaKey,other.selected!!.mediaKey)
         assertEquals("movie:other",other.playbackItem!!.mediaKey)
+    }
+
+    @Test fun similarTitleOpensDetailsWithoutStartingPlayback() {
+        val original = CatalogItem(mediaKey="movie:origin",title="Origem",genres=listOf("Drama"))
+        val similar = CatalogItem(mediaKey="movie:similar",title="Outra história",genres=listOf("Drama"))
+        var opened = ""
+        var played = false
+        compose.setContent { BrasaTheme {
+            DetailsScreen(BrasaUiState(selected=original,catalog=CatalogResponse(movies=listOf(original,similar))),
+                onPlay={played=true},onPlayFromStart={},onPrefetch={},onCancelPreload={},onFavorite={},onSignal={_,_->},onBack={},onItem={opened=it.mediaKey})
+        } }
+        compose.onAllNodes(hasScrollToIndexAction()).onFirst().performScrollToIndex(1)
+        compose.onNodeWithText("Outra história").performClick()
+        compose.runOnIdle { assertEquals(similar.mediaKey,opened); assertFalse(played) }
     }
     @Test fun restartExplicitlyClearsCompletedState() {
         val movie=CatalogItem(mediaKey="movie:a",completed=true,progress=WatchProgress(completed=true))

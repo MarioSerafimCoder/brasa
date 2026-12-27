@@ -1,3 +1,4 @@
+import { ForbiddenError } from "./app-errors.mjs";
 import {
   defaultUserState,
   emptyProfileState,
@@ -25,6 +26,8 @@ export function createProfileController({
   queueUserStateWrite,
   readJsonBody,
   sendJson,
+  filterState = (profile, state) => state,
+  authorizeMedia = () => true,
 }) {
   const pinAttempts = new Map();
   async function handleProfilesApi(request, response, url) {
@@ -62,9 +65,14 @@ export function createProfileController({
     const profileIndex = state.profiles.findIndex(
       (item) => item.id === profileId,
     );
+    const scopedProfile = state.profiles[profileIndex];
+    if (scopedProfile.kind === "kids" && ["favorites", "progress"].includes(resource) && resourceId) {
+      const mediaKey = resource === "favorites" ? `movie:${resourceId}` : resourceId;
+      if (!await authorizeMedia(mediaKey, scopedProfile)) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
+    }
     if (request.method === "GET" && resource === "state")
       return sendJson(response, 200, {
-        state: state.states[profileId] || emptyProfileState(),
+        state: await filterState(scopedProfile, state.states[profileId] || emptyProfileState()),
       });
     if (request.method === "PUT" && resource === "preferences") {
       const current = state.states[profileId],
@@ -75,7 +83,7 @@ export function createProfileController({
         updatedAt: new Date().toISOString(),
       });
       await queueUserStateWrite(state);
-      return sendJson(response, 200, { state: state.states[profileId] });
+      return sendJson(response, 200, { state: await filterState(scopedProfile, state.states[profileId]) });
     }
     if (request.method === "PATCH" && resource === "state") {
       state.states[profileId] = validateProfileState(
@@ -85,7 +93,7 @@ export function createProfileController({
         ),
       );
       await queueUserStateWrite(state);
-      return sendJson(response, 200, { state: state.states[profileId] });
+      return sendJson(response, 200, { state: await filterState(scopedProfile, state.states[profileId]) });
     }
     if (request.method === "PUT" && resource === "state") {
       const input = await readJsonBody(request),
@@ -102,7 +110,7 @@ export function createProfileController({
         updatedAt: new Date().toISOString(),
       });
       await queueUserStateWrite(state);
-      return sendJson(response, 200, { state: state.states[profileId] });
+      return sendJson(response, 200, { state: await filterState(scopedProfile, state.states[profileId]) });
     }
     if (request.method === "PUT" && !resource) {
       state.profiles[profileIndex] = validateProfile(
@@ -177,6 +185,7 @@ export function createProfileController({
           ...(await readJsonBody(request)),
           lastWatchedAt: new Date().toISOString(),
         });
+        if (scopedProfile.kind === "kids" && !await authorizeMedia(entry.mediaKey, scopedProfile)) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
         state.states[profileId].history = [
           entry,
           ...state.states[profileId].history.filter(
@@ -187,6 +196,7 @@ export function createProfileController({
         return sendJson(response, 200, { ok: true });
       }
       if (request.method === "DELETE") {
+        if (scopedProfile.kind === "kids" && !await authorizeMedia(entry.mediaKey, scopedProfile)) throw new ForbiddenError("Conteúdo indisponível para este perfil.");
         state.states[profileId].history = [];
         await queueUserStateWrite(state);
         return sendJson(response, 200, { ok: true });
@@ -244,6 +254,7 @@ export function createProfileController({
     if (state.profiles.some((item) => item.id === profile.id))
       throw new ValidationError("Já existe um perfil com este identificador.");
     if (input.pin) profile.pinHash = hashPin(input.pin);
+    if (profile.kidsPolicy?.exitProtected && !profile.pinHash && !state.parental?.pinHash) throw new ValidationError("Configure o código parental antes de proteger a saída.");
     state.profiles = [...state.profiles, profile];
     state.states = { ...state.states, [profile.id]: emptyProfileState() };
     await queueUserStateWrite(state);
@@ -255,13 +266,14 @@ export function createProfileController({
       index = state.profiles.findIndex((item) => item.id === id);
     if (index < 0) throw new ValidationError("Perfil não encontrado.");
     const current = state.profiles[index],
-      profile = validateProfile({ ...current, ...input, id }, id);
+      profile = validateProfile({ ...current, ...input, id, kidsPolicy: { ...current.kidsPolicy, ...input.kidsPolicy } }, id);
     profile.pinHash =
       input.pin === undefined
         ? current.pinHash
         : input.pin
           ? hashPin(input.pin)
           : "";
+    if (profile.kidsPolicy?.exitProtected && !profile.pinHash && !state.parental?.pinHash) throw new ValidationError("Configure o código parental antes de proteger a saída.");
     state.profiles = state.profiles.map((item) =>
       item.id === id ? profile : item,
     );

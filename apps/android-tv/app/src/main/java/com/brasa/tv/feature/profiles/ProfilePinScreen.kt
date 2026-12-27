@@ -44,7 +44,7 @@ import com.brasa.tv.designsystem.BrasaType
 import kotlinx.coroutines.delay
 
 @Composable
-fun ProfilePinScreen(state: BrasaUiState, onVerify: (String) -> Unit, onBack: () -> Unit) {
+fun ProfilePinScreen(state: BrasaUiState, parental: Boolean, onVerify: (String) -> Unit, onBack: () -> Unit) {
     var pin by remember { mutableStateOf("") }
     val firstKey = remember { FocusRequester() }
     BackHandler(onBack = onBack)
@@ -56,7 +56,7 @@ fun ProfilePinScreen(state: BrasaUiState, onVerify: (String) -> Unit, onBack: ()
         Column(Modifier.fillMaxSize().padding(horizontal = BrasaSpacing.safe), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             BrasaLogo()
             Spacer(Modifier.height(BrasaSpacing.x3))
-            Text("PIN de ${state.profile?.name.orEmpty()}", color = Color.White, fontSize = BrasaType.page, fontWeight = FontWeight.ExtraBold)
+            Text(if (parental) "Código parental" else "PIN do perfil", color = Color.White, fontSize = BrasaType.page, fontWeight = FontWeight.ExtraBold)
             Spacer(Modifier.height(BrasaSpacing.x1))
             Text("Use o controle remoto para informar os quatro números.", color = BrasaTextMuted, fontSize = BrasaType.body)
             Spacer(Modifier.height(BrasaSpacing.x3))

@@ -26,9 +26,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import com.brasa.tv.feature.server.DiscoveredServer
 import java.util.concurrent.ConcurrentHashMap
 
 class BrasaRepository(
@@ -39,7 +42,11 @@ class BrasaRepository(
     private val cache: TvCacheStore,
     private val progressSync: ProgressSync,
     private val networkAvailable: () -> Boolean = { true },
+    nearbyServers: () -> Flow<List<DiscoveredServer>> = { emptyFlow() },
+    subnetAddresses: () -> List<String> = { emptyList() },
 ) {
+    private val sessionLock = Mutex()
+    private val discovery = PairedServerDiscovery(api, nearbyServers, subnetAddresses)
     private val playbackCache = ConcurrentHashMap<String, Pair<Long, PlaybackInfo>>()
     @Volatile private var profileCache: Pair<Long, List<com.brasa.tv.core.model.Profile>>? = null
 
@@ -52,10 +59,17 @@ class BrasaRepository(
         if (!networkAvailable()) throw ConnectionException(ConnectionProblem.NO_NETWORK)
     }
 
-    suspend fun connect(rawAddress: String): ServerInfo {
+    suspend fun connect(rawAddress: String): ServerInfo = sessionLock.withLock {
         requireNetwork()
         val base = LocalServerAddress.normalize(rawAddress)
-        val previous = settings().serverBaseUrl
+        val current = settings()
+        val previous = current.serverBaseUrl
+        val session = tokens.load()
+        if (session != null) {
+            if (previous == base) return@withLock restoreSaved(current, session)
+            val verified = discovery.probe(base, session)
+            if (verified?.reconnect != null) return@withLock acceptServer(current, session, base, verified)
+        }
         val info = api.bootstrap(base)
         if (info.apiVersion != 1) throw ConnectionException(ConnectionProblem.INCOMPATIBLE)
         if (tokens.hasToken() && previous != base) {
@@ -63,29 +77,55 @@ class BrasaRepository(
             profileCache = null
             playbackCache.clear()
         }
-        settings.saveServer(base, info.name)
+        settings.saveServer(base, info.name, info.reconnectSupported)
         http.bindServer(base)
         bindProgress(base)
         if (tokens.hasToken()) profileCache = System.currentTimeMillis() to api.profiles(base)
-        return info
+        info
     }
 
-    suspend fun restore(): ServerInfo? {
+    suspend fun restore(): ServerInfo? = sessionLock.withLock {
         val current = settings()
-        if (current.serverBaseUrl.isBlank() || !tokens.hasToken()) return null
+        val session = tokens.load() ?: return@withLock null
+        if (current.serverBaseUrl.isBlank()) return@withLock null
         requireNetwork()
-        http.bindServer(current.serverBaseUrl)
-        bindProgress(current.serverBaseUrl)
-        return try {
-            coroutineScope {
-                val info = async { api.bootstrap(current.serverBaseUrl) }
-                val profiles = async { api.profiles(current.serverBaseUrl) }
-                val loadedProfiles = profiles.await()
-                profileCache = System.currentTimeMillis() to loadedProfiles
-                info.await().also { if (it.apiVersion != 1) throw ConnectionException(ConnectionProblem.INCOMPATIBLE) }
-            }
+        try {
+            restoreSaved(current, session)
         } catch (error: Exception) {
             throw ConnectionException(problem(error), error)
+        }
+    }
+
+    private suspend fun restoreSaved(current: AppSettings, session: DeviceSession): ServerInfo {
+        val saved = current.serverBaseUrl
+        val info = discovery.probe(saved, session)
+        if (info?.reconnect != null || (info != null && !info.reconnectSupported && !current.requireReconnectProof)) {
+            return acceptServer(current, session, saved, info)
+        }
+        val found = discovery.find(saved, session) ?: throw ConnectionException(ConnectionProblem.SERVER_UNAVAILABLE)
+        val verified = discovery.probe(found, session)?.takeIf { it.reconnect != null }
+            ?: throw ConnectionException(ConnectionProblem.SERVER_UNAVAILABLE)
+        return acceptServer(current, session, found, verified)
+    }
+
+    private suspend fun acceptServer(current: AppSettings, session: DeviceSession, base: String, info: ServerInfo): ServerInfo {
+        if (info.apiVersion != 1) throw ConnectionException(ConnectionProblem.INCOMPATIBLE)
+        http.bindServer(base)
+        try {
+            val profiles = api.profiles(base)
+            progressSync.reconnect(
+                com.brasa.tv.data.storage.ProgressDestination(current.serverBaseUrl, session.deviceId),
+                com.brasa.tv.data.storage.ProgressDestination(base, session.deviceId),
+            )
+            if (base != current.serverBaseUrl || info.reconnectSupported != current.requireReconnectProof) {
+                settings.saveServer(base, info.name, info.reconnectSupported)
+            }
+            if (base != current.serverBaseUrl) playbackCache.clear()
+            profileCache = System.currentTimeMillis() to profiles
+            return info
+        } catch (failure: Exception) {
+            http.bindServer(settings().serverBaseUrl)
+            throw failure
         }
     }
 
@@ -118,7 +158,12 @@ class BrasaRepository(
         if (cached != null && System.currentTimeMillis() - cached.first < PROFILE_CACHE_MS) return cached.second
         return api.profiles(requireServer()).also { profileCache = System.currentTimeMillis() to it }
     }
-    suspend fun selectProfile(id: String) = settings.saveProfile(id)
+    suspend fun profileSession() = api.profileSession(requireServer())
+    suspend fun authorizeProfile(id:String,parentalPin:String,pin:String) = api.authorizeProfile(requireServer(),id,parentalPin,pin)
+    suspend fun selectProfile(id: String) {
+        playbackCache.clear()
+        settings.saveProfile(id)
+    }
 
     suspend fun cachedHome(profileId: String): HomeResponse? {
         val base = requireServer()
@@ -138,10 +183,41 @@ class BrasaRepository(
 
     suspend fun home(profileId: String): HomeResponse {
         val base = requireServer()
-        val response = runCatching { api.home(base, profileId) }.getOrElse { catalogAsHome(api.catalog(base, profileId)) }
+        val response = try {
+            api.home(base, profileId)
+        } catch (failure: com.brasa.tv.core.network.BrasaApiException) {
+            if (failure.status != 404) throw failure
+            catalogAsHome(api.catalog(base, profileId))
+        }
         val resolved = response.copy(rows = response.rows.map { row -> row.copy(items = row.items.map { it.withArtwork(base) }) })
-        cache.saveHome(base, profileId, resolved)
+        if (resolved.profile.kind != "kids") {
+            try { cache.saveHome(base, profileId, resolved) }
+            catch (failure: java.io.IOException) {
+                android.util.Log.w("BRasaCache", "Não foi possível guardar a tela inicial.", failure)
+            }
+        }
         return resolved
+    }
+
+    suspend fun homeRow(profileId: String, id: String, offset: Int): HomeRow {
+        val base = requireServer()
+        val row = api.homeRow(base, profileId, id, offset)
+        return row.copy(items = row.items.map { it.withArtwork(base) })
+    }
+
+    suspend fun details(profileId: String, key: String): CatalogItem {
+        val base = requireServer()
+        return api.details(base, profileId, key).withArtwork(base)
+    }
+
+    suspend fun kidsGroup(profileId:String,id:String): com.brasa.tv.core.model.HomeRow {
+        val base = requireServer()
+        val row = api.kidsGroup(base,profileId,id)
+        return row.copy(items = row.items.map { it.withArtwork(base) })
+    }
+    suspend fun kidsSurprise(profileId:String): CatalogItem {
+        val base = requireServer()
+        return api.kidsSurprise(base,profileId).withArtwork(base)
     }
 
     suspend fun catalog(profileId: String): CatalogResponse {
@@ -165,13 +241,20 @@ class BrasaRepository(
         val subtitleDelay = settings.subtitleDelay(playbackSettings.serverBaseUrl, profileId, key)
         val effectiveFallback = if (stability) "transcode" else fallbackMode
         val cacheKey = "$profileId:$key:$effectiveFallback:$stability:$prepare:${positionMs ?: "saved"}"
+        val time = android.os.SystemClock.elapsedRealtime()
+        playbackCache.entries.removeAll { time - it.value.first >= PLAYBACK_CACHE_MS }
         val cached = playbackCache[cacheKey]
-        if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.first < PLAYBACK_CACHE_MS) return cached.second.copy(subtitleDelayMs = subtitleDelay)
+        if (!forceRefresh && cached?.second?.kids != true && cached != null) return cached.second.copy(subtitleDelayMs = subtitleDelay)
         if (positionMs == null && progressSync.pending(profileId, key) != null) progressSync.flush(profileId, key)
         val localProgress = if (positionMs == null) progressSync.pending(profileId, key) else null
         val resume = positionMs ?: localProgress?.takeUnless { it.completed }?.let { (it.currentTime * 1000).toLong() }
         val value = api.playback(requireServer(), profileId, key, effectiveFallback, prepare, resume, stability).copy(prioritizeStability = stability, subtitleDelayMs = subtitleDelay)
-        if (value.preparationStatus == "ready") playbackCache[cacheKey] = System.currentTimeMillis() to value else playbackCache.remove(cacheKey)
+        if (value.preparationStatus == "ready" && !value.kids) {
+            if (playbackCache.size >= 64) playbackCache.entries.minByOrNull { it.value.first }?.let {
+                playbackCache.remove(it.key, it.value)
+            }
+            playbackCache[cacheKey] = android.os.SystemClock.elapsedRealtime() to value
+        } else playbackCache.remove(cacheKey)
         return value
     }
 
@@ -184,13 +267,14 @@ class BrasaRepository(
     suspend fun savePreferences(profileId: String, autoplayNext: Boolean) = api.preferences(requireServer(), profileId, autoplayNext)
     suspend fun resetPersonalization(profileId: String) = api.resetPersonalization(requireServer(), profileId)
     suspend fun verifyPin(profileId: String, pin: String) = api.verifyPin(requireServer(), profileId, pin).valid
+    suspend fun pingServer() = api.bootstrap(requireServer())
     suspend fun networkStatus() = api.networkStatus(requireServer())
     suspend fun startNetworkTest(profile: String, durationSeconds: Int = 60) = api.startNetworkTest(requireServer(), profile, durationSeconds)
     suspend fun networkTestStatus(id: String) = api.networkTestStatus(requireServer(), id)
     suspend fun measureNetworkTest(path: String, onProgress: (Long, Long) -> Unit) = api.measureNetworkTest(requireServer(), path, onProgress)
     suspend fun cancelNetworkTest(id: String) = api.cancelNetworkTest(requireServer(), id)
 
-    suspend fun forget() {
+    suspend fun forget() = sessionLock.withLock {
         progressSync.forget()
         tokens.clear()
         settings.forgetServer()
@@ -199,7 +283,20 @@ class BrasaRepository(
         cache.clear()
     }
 
-    suspend fun search(profileId: String, query: String): List<CatalogItem> {
+    suspend fun searchPage(profileId: String, query: String, offset: Int): com.brasa.tv.core.model.SearchPage {
+        if (query.isBlank()) return com.brasa.tv.core.model.SearchPage()
+        val base = requireServer()
+        return try {
+            api.searchPage(base, profileId, query.trim(), offset).let { page ->
+                page.copy(items = page.items.map { it.withArtwork(base) })
+            }
+        } catch (failure: com.brasa.tv.core.network.BrasaApiException) {
+            if (failure.status != 404 || offset != 0) throw failure
+            com.brasa.tv.core.model.SearchPage(search(profileId, query))
+        }
+    }
+
+    private suspend fun search(profileId: String, query: String): List<CatalogItem> {
         val value = query.trim()
         if (value.isBlank()) return emptyList()
         val base = requireServer()

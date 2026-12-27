@@ -41,6 +41,16 @@ try {
             ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
         const payload = await response.json(); assert.equal(response.status, expected, JSON.stringify(payload)); return payload;
     }
+    const searchPath = "/api/v1/tv/search-page?profileId=mario&q=test";
+    await call(searchPath, "GET", undefined, false, 401);
+    await call(searchPath.replace("profileId=mario", "profileId=isabele"), "GET", undefined, true, 403);
+    const search = (await call(searchPath, "GET", undefined, true)).data;
+    assert.equal(search.items.length, 12);
+    assert.equal(search.nextOffset, null);
+    const introPath = "/api/v1/tv/intro/episode:unknown?profileId=mario";
+    const introEdit = { startMs: 100, endMs: 1000, playbackRevision: "1-1", applyToSeason: true };
+    await call(introPath, "PUT", introEdit, false, 401);
+    await call(introPath, "PUT", introEdit, true, 403);
     const initial = (await call("/api/profiles/mario/state")).state;
     const thumbnailPath = "/api/v1/tv/thumbnail/movie:1?profileId=mario&positionMs=10000&allowGenerate=1";
     assert.equal((await fetch(base + thumbnailPath)).status, 401);

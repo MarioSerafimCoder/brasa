@@ -18,6 +18,25 @@ try {
     const persisted = JSON.parse(await fs.readFile(path.join(root, "data", "media-state.json"), "utf8"));
     assert.equal(persisted.version, 5);
     assert.equal(persisted.settings.hlsStartBufferSeconds, 12);
+    const store = createMediaStateStore(root);
+    await store.load();
+    const backup = path.join(root, "data", "media-state.backup.json");
+    await fs.rm(backup);
+    await fs.mkdir(backup);
+    await assert.rejects(store.update("movie:failed", { status: "failed" }));
+    assert.equal(await store.get("movie:failed"), undefined);
+    await fs.rmdir(backup);
+    await Promise.all([
+        store.update("movie:1", { status: "ready" }),
+        store.update("movie:1", { progress: 100 }),
+        store.update("movie:2", { status: "pending" }),
+    ]);
+    const reopened = createMediaStateStore(root);
+    assert.deepEqual(await reopened.get("movie:1"), await store.get("movie:1"));
+    assert.equal((await reopened.get("movie:1")).status, "ready");
+    assert.equal((await reopened.get("movie:1")).progress, 100);
+    assert.equal((await reopened.get("movie:2")).status, "pending");
+    assert.equal(await reopened.get("movie:failed"), undefined);
     console.log("Estado de mídia: baixa latência e prioridade da reprodução aprovadas.");
 } finally {
     await fs.rm(root, { recursive: true, force: true });

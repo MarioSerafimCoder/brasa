@@ -16,6 +16,7 @@ const batch = { id: randomUUID(), mediaKey: "episode:test", events: [event(1, "s
 try {
     let payload, result;
     const controller = createDeviceController({
+    profileSessions: { requireProfile: async (_device, profileId) => ({ profileId }) },
         auth: {
             requireDevice: async request => { if (request.headers.token !== "test-token") throw new UnauthorizedError(); return { id: "tv1" }; },
             requireProfile: (_device, profile) => { if (profile !== "p1") throw new ForbiddenError(); return profile; },

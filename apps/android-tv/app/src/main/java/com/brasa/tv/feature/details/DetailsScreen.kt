@@ -91,6 +91,7 @@ fun DetailsScreen(
     onFavorite: () -> Unit,
     onSignal: (String, Boolean) -> Unit,
     onBack: () -> Unit,
+    onItem: (CatalogItem) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     val item = state.selected ?: return MessagePanel("Conteúdo indisponível", "Volte e escolha outro item.", "Voltar", onBack)
@@ -103,7 +104,7 @@ fun DetailsScreen(
     val detailsListState = androidx.compose.foundation.lazy.rememberLazyListState()
     val episodesState = androidx.compose.foundation.lazy.rememberLazyListState()
     val episodeKeys = selectedSeason?.episodes.orEmpty().map { it.mediaKey }
-    val similar = state.catalog?.let { catalog -> (catalog.movies + catalog.series).filter { candidate -> candidate.mediaKey != item.mediaKey && candidate.genres.any(item.genres::contains) }.take(12) }.orEmpty()
+    val similar = state.catalog?.let { catalog -> similarTitles(item, catalog.movies + catalog.series) }.orEmpty()
     val similarState = androidx.compose.foundation.lazy.rememberLazyListState()
     val seasonState = androidx.compose.foundation.lazy.rememberLazyListState()
     val seasonKeys = item.seasons.map { "season:" + it.seasonNumber }
@@ -112,7 +113,7 @@ fun DetailsScreen(
     focusMemory.RestoreItems(focusKeys) { index ->
         val key = focusKeys[index]
         val section = when { key in similarKeys -> if (item.seasons.isEmpty()) 1 else 2; key in seasonKeys || key in episodeKeys -> 1; else -> 0 }
-        if (detailsListState.layoutInfo.visibleItemsInfo.none { it.index == section }) detailsListState.scrollToItem(section)
+        if (section == 0 || detailsListState.layoutInfo.visibleItemsInfo.none { it.index == section }) detailsListState.scrollToItem(section)
         val row = when { key in similarKeys -> similarState to similarKeys.indexOf(key); key in episodeKeys -> episodesState to episodeKeys.indexOf(key); key in seasonKeys -> seasonState to seasonKeys.indexOf(key); else -> null }
         row?.let { (list, target) -> if (list.layoutInfo.visibleItemsInfo.none { it.index == target }) list.scrollToItem(target) }
     }
@@ -134,13 +135,19 @@ fun DetailsScreen(
     }
     DisposableEffect(item.mediaKey) { onDispose { if (!keepPreload) onCancelPreload() } }
 
+    Column(Modifier.fillMaxSize().background(BrasaBackground)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = BrasaSpacing.safe, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            BrasaButton("Voltar", onBack, style = BrasaButtonStyle.Ghost, leadingIcon = BrasaIcon.Back)
+            Spacer(Modifier.width(16.dp))
+            BrasaLogo()
+        }
     LazyColumn(
         state = detailsListState,
-        modifier = Modifier.fillMaxSize().background(BrasaBackground),
+        modifier = Modifier.weight(1f).fillMaxWidth(),
         contentPadding = PaddingValues(bottom = BrasaSpacing.x8),
     ) {
         item {
-            Box(Modifier.fillMaxWidth().heightIn(min = if (item.type == "series") 530.dp else 560.dp).testTag("details-hero")) {
+            Box(Modifier.fillMaxWidth().heightIn(min = if (item.type == "series") 450.dp else 480.dp).testTag("details-hero")) {
                 AsyncImage(
                     model = item.backdrop.ifBlank { item.poster },
                     contentDescription = item.title,
@@ -149,13 +156,8 @@ fun DetailsScreen(
                 )
                 Box(Modifier.matchParentSize().testTag("details-scrim").background(Brush.horizontalGradient(listOf(BrasaBackground, BrasaBackground.copy(alpha = .93f), BrasaBackground.copy(alpha = .22f), Color.Transparent))))
                 Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(BrasaBackground.copy(alpha = .08f), Color.Transparent, BrasaBackground))))
-                Row(Modifier.align(Alignment.TopStart).padding(start = 42.dp, top = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BrasaButton("Voltar", onBack, style = BrasaButtonStyle.Ghost, leadingIcon = BrasaIcon.Back)
-                    Spacer(Modifier.width(16.dp))
-                    BrasaLogo()
-                }
                 Column(
-                    Modifier.align(Alignment.TopStart).widthIn(max = 760.dp).padding(start = BrasaSpacing.safe, top = 102.dp, bottom = 34.dp),
+                    Modifier.align(Alignment.TopStart).widthIn(max = 760.dp).padding(start = BrasaSpacing.safe, top = 22.dp, bottom = 34.dp),
                 ) {
                     Text(metadata(item), color = BrasaTextMuted, fontSize = BrasaType.metadata, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(7.dp))
@@ -233,9 +235,10 @@ fun DetailsScreen(
             Text("Títulos semelhantes", modifier = Modifier.padding(horizontal = BrasaSpacing.safe), color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.ExtraBold)
             Spacer(Modifier.height(10.dp))
             LazyRow(state = similarState, contentPadding = PaddingValues(horizontal = BrasaSpacing.safe, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                items(similar, key = { it.mediaKey }) { candidate -> com.brasa.tv.designsystem.MediaCard(candidate, { focusMemory.select("similar:" + candidate.mediaKey); keepPreload = true; onPlay(candidate.playableItem()) }, modifier = focusMemory.modifier("similar:" + candidate.mediaKey), format = if (candidate.type == "series") com.brasa.tv.designsystem.MediaCardFormat.Landscape else com.brasa.tv.designsystem.MediaCardFormat.Poster, onFocused = { onPrefetch(candidate.playableItem()) }) }
+                items(similar, key = { it.mediaKey }) { candidate -> com.brasa.tv.designsystem.MediaCard(candidate, { focusMemory.select("similar:" + candidate.mediaKey); onItem(candidate) }, modifier = focusMemory.modifier("similar:" + candidate.mediaKey), format = if (candidate.type == "series") com.brasa.tv.designsystem.MediaCardFormat.Landscape else com.brasa.tv.designsystem.MediaCardFormat.Poster, onFocused = { onPrefetch(candidate.playableItem()) }) }
             }
         }
+    }
     }
     if (showMoreOptions) MoreOptionsDialog(item, onSignal,
         onPlayFromStart = { showMoreOptions = false; focusMemory.select("more"); keepPreload = true; onPlayFromStart(firstPlayable) },
@@ -278,7 +281,7 @@ private fun EpisodeCard(episode: CatalogItem, highlighted: Boolean, modifier: Mo
     Column(
         modifier.width(330.dp).graphicsLayer { scaleX = if (focused) 1.035f else 1f; scaleY = if (focused) 1.035f else 1f }
             .background(if (highlighted) BrasaSurface.copy(alpha = .98f) else BrasaSurface, RoundedCornerShape(16.dp))
-            .border(if (focused || highlighted) 3.dp else 1.dp, if (focused) BrasaFocus else if (highlighted) BrasaOrange else BrasaBorder, RoundedCornerShape(16.dp))
+            .border(if (focused) 3.dp else 1.dp, if (focused) BrasaFocus else BrasaBorder, RoundedCornerShape(16.dp))
             .clip(RoundedCornerShape(16.dp)).onFocusChanged { focused = it.isFocused }.clickable(role = Role.Button, onClick = onClick),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(BrasaBackground)) {
@@ -299,7 +302,7 @@ private fun EpisodeCard(episode: CatalogItem, highlighted: Boolean, modifier: Mo
                 }
             }
         }
-        Column(Modifier.fillMaxWidth().heightIn(min = 116.dp).padding(13.dp)) {
+        Column(Modifier.fillMaxWidth().height(162.dp).padding(13.dp)) {
             Text(episode.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(6.dp))
             Text(episode.overview.ifBlank { "Resumo sem spoilers em preparação." }, color = BrasaTextMuted, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)

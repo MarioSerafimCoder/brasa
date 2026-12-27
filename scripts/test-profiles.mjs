@@ -10,7 +10,7 @@ const persisted = JSON.parse(JSON.stringify({ states: { adult: state, guest: nor
 const adultReloaded = normalizeProfileState(persisted.states.adult, { validateMediaKey: (key) => /^(movie|series):/.test(key) });
 const guestReloaded = normalizeProfileState(persisted.states.guest, { validateMediaKey: (key) => /^(movie|series):/.test(key) });
 assert.deepEqual(adultReloaded.favorites, ["1", "movie:1"]); assert.deepEqual(guestReloaded.favorites, ["series:show"]); assert.ok(!guestReloaded.favorites.includes("movie:1"));
-assert.equal(contentRatingLevel("Livre"), 0); assert.equal(contentRatingLevel("PG"), 12); assert.equal(canAccessContent({ audience: "general", contentRating: "PG" }, { kind: "kids", maxContentRating: 10 }), false); assert.equal(canAccessContent({ audience: "kids" }, { kind: "kids", maxContentRating: 10 }), true); assert.equal(canAccessContent({ audience: "adult" }, { kind: "kids" }), false); assert.equal(canAccessContent({ audience: "general" }, { kind: "adult" }), true);
+assert.equal(contentRatingLevel("Livre"), 0); assert.equal(contentRatingLevel("PG"), 12); assert.equal(canAccessContent({ audience: "general", contentRating: "PG" }, { kind: "kids", maxContentRating: 10 }), false); assert.equal(canAccessContent({ audience: "kids" }, { kind: "kids", maxContentRating: 10 }), false); assert.equal(canAccessContent({ audience: "adult" }, { kind: "kids" }), false); assert.equal(canAccessContent({ audience: "general" }, { kind: "adult" }), true);
 const recent = sortRecentlyWatched([
     { mediaKey: "movie:old", progress: { percentage: 40, updatedAt: "2026-07-20T10:00:00.000Z" } },
     { mediaKey: "series:new", progress: { percentage: 100, completed: true, updatedAt: "2026-07-22T10:00:00.000Z" } },

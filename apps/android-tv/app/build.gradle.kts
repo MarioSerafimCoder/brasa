@@ -60,6 +60,7 @@ dependencies {
     implementation(libs.media3.exoplayer); implementation(libs.media3.exoplayer.hls); implementation(libs.media3.ui); implementation(libs.media3.session); implementation(libs.media3.okhttp); implementation(libs.media3.database)
     implementation(libs.datastore); implementation(libs.coroutines.android); implementation(libs.serialization.json)
     implementation(libs.okhttp); implementation(libs.okhttp.logging); implementation(libs.coil.compose); implementation(libs.coil.network)
+    implementation("org.bouncycastle:bcprov-jdk18on:1.81")
     testImplementation(libs.junit); testImplementation(libs.mockwebserver)
     testImplementation("org.robolectric:robolectric:4.16")
     testImplementation(platform(libs.compose.bom))

@@ -38,6 +38,10 @@ class ProgressSync(
         }
     } }
     fun bind(value: ProgressDestination) { destination = value; wake.trySend(Unit) }
+    suspend fun reconnect(previous: ProgressDestination, next: ProgressDestination) {
+        if (previous != next) drain.withLock { writes.withLock { outbox.move(previous, next); destination = next } }
+        bind(next)
+    }
     fun retry() { wake.trySend(Unit) }
     /** Capture the destination before launching: changing profiles/server cannot redirect a save. */
     fun enqueue(profileId: String, mediaKey: String, value: WatchProgress): Job {
@@ -56,11 +60,12 @@ class ProgressSync(
         return value
     }
     private suspend fun persist(target: ProgressDestination, profileId: String, mediaKey: String, value: WatchProgress) = writes.withLock {
+        val current = destination?.takeIf { it.deviceId == target.deviceId } ?: target
         val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date())
-        outbox.put(PendingProgress(destination = target, profileId = profileId, mediaKey = mediaKey, value = value.copy(updatedAt = timestamp)))
+        outbox.put(PendingProgress(destination = current, profileId = profileId, mediaKey = mediaKey, value = value.copy(updatedAt = timestamp)))
         localWriteFailed = false
-        if (destination == target) {
-            val count = outbox.pending(target).size
+        if (destination == current) {
+            val count = outbox.pending(current).size
             mutable.value = ProgressSyncState(count, "Ponto salvo na TV. Aguardando sincronização com o computador.")
         }
         wake.trySend(Unit)
