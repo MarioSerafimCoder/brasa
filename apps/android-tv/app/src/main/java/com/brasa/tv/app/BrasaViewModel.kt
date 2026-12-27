@@ -302,10 +302,29 @@ class BrasaViewModel(
         mutable.value = mutable.value.copy(selected = item)
         val profile = mutable.value.profile ?: return
         if (!item.summary || mutable.value.previewMode) return
+        loadDetails(item, profile)
+    }
+
+    fun loadSeason(season: Int) {
+        val item = mutable.value.selected ?: return
+        val profile = mutable.value.profile ?: return
+        if (mutable.value.previewMode || item.summary ||
+            item.seasons.none { it.seasonNumber == season && !it.episodesLoaded }) return
+        detailsJob?.cancel()
+        loadDetails(item, profile, season)
+    }
+
+    private fun loadDetails(item: CatalogItem, profile: Profile, season: Int? = null) {
         detailsJob = launch(Catalog) {
-            val details = repository.details(profile.id, item.mediaKey)
-            if (mutable.value.profile?.id == profile.id && mutable.value.selected?.mediaKey == item.mediaKey)
-                mutable.value = mutable.value.copy(selected = details.copy(searchHint = item.searchHint))
+            val details = repository.details(profile.id, item.mediaKey, season)
+            val selected = mutable.value.selected
+            if (mutable.value.profile?.id != profile.id || selected?.mediaKey != item.mediaKey) return@launch
+            val seasons = details.seasons.map { loaded ->
+                val cached = selected.seasons.find { it.seasonNumber == loaded.seasonNumber }
+                if (profile.kind != "kids" && !selected.summary && !loaded.episodesLoaded && cached?.episodesLoaded == true &&
+                    cached.episodes.size == loaded.episodeCount) cached else loaded
+            }
+            mutable.value = mutable.value.copy(selected = details.copy(seasons = seasons, searchHint = selected.searchHint))
         }
     }
 

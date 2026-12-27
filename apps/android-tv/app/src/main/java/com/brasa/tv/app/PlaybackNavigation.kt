@@ -23,6 +23,8 @@ fun BrasaUiState.withPlaybackProgress(mediaKey: String, progress: WatchProgress,
         }
         if (item.seasons.none { season -> season.episodes.any { it.mediaKey == mediaKey } }) return item
         val changed = item.copy(seasons = item.seasons.map { season -> season.copy(episodes = season.episodes.map(::update)) })
+        if (item.summary || item.seasons.any { !it.episodesLoaded })
+            return changed.copy(progress = if (mediaKey == item.resumeMediaKey) stamped else item.progress)
         val continuation = changed.seriesContinuation()
         val episode = continuation.episode
         return changed.copy(

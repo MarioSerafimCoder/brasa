@@ -30,7 +30,7 @@ export function createTvCatalogService({ readUserState, tvLibraryCache, profileA
     return publicProfiles(state.profiles.filter(profile => profileAccess(device, profile))).map(normalizeTvProfile);
   }
 
-  async function tvCatalog(device, profileId, state = null) {
+  async function tvCatalog(device, profileId, state = null, compact = false) {
     state ||= await readUserState();
     const profile = state.profiles.find((item) => item.id === profileId);
     if (
@@ -67,7 +67,7 @@ export function createTvCatalogService({ readUserState, tvLibraryCache, profileA
     return {
       profile: normalizeTvProfile(publicProfile(profile)),
       movies,
-      series,
+      series: compact ? series.map(compactItem) : series,
       collections,
       favorites: visibleState.favorites,
       progress: normalizeTvProgressMap(visibleState.progress),
@@ -131,13 +131,27 @@ export function createTvCatalogService({ readUserState, tvLibraryCache, profileA
     return { ...row, items: row.items.slice(offset, end).map(compactItem), nextOffset: end < row.items.length ? end : null };
   }
 
-  async function tvDetails(device, profileId, mediaKey) {
+  async function tvDetails(device, profileId, mediaKey, paged = false, requestedSeason = null) {
     const state = await readUserState();
     const profile = state.profiles.find(item => item.id === profileId && profileAccess(device, item));
     const library = await tvLibraryCache.load();
     const series = library.series.find(item => "series:" + item.id === mediaKey);
     if (!profile || !series || !authorizeSeries(series, profile).allowed) throw new NotFoundError("Série indisponível.");
-    return tvSeries(series, profileId, profile, validateProfileState(state.states[profileId] || {}));
+    const details = tvSeries(series, profileId, profile, validateProfileState(state.states[profileId] || {}));
+    if (!paged) return details;
+    const continuation = details.seasons.flatMap(season => season.episodes).find(episode => episode.mediaKey === details.resumeMediaKey);
+    const seasonNumber = requestedSeason ?? continuation?.seasonNumber ?? details.seasons[0]?.seasonNumber;
+    if (requestedSeason !== null && !details.seasons.some(season => season.seasonNumber === requestedSeason))
+      throw new NotFoundError("Temporada indisponível.");
+    return {
+      ...details,
+      seasons: details.seasons.map(season => ({
+        ...season,
+        episodeCount: season.episodes.length,
+        episodesLoaded: season.seasonNumber === seasonNumber,
+        episodes: season.seasonNumber === seasonNumber ? season.episodes : season.episodes.filter(episode => episode === continuation)
+      }))
+    };
   }
 
   async function tvSearch(device, profileId, query, page = null) {

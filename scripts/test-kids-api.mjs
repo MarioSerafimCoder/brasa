@@ -31,10 +31,11 @@ try {
     ];
     const episodes = [
         { id: "ep1", title: "Piloto", seasonNumber: 1, episodeNumber: 1, video: "assets/series/a.mp4" },
-        { id: "ep2", title: "Final adulto", seasonNumber: 1, episodeNumber: 2, contentRating: "16", video: "assets/series/b.mp4" }
+        { id: "ep2", title: "Final adulto", seasonNumber: 1, episodeNumber: 2, contentRating: "16", video: "assets/series/b.mp4" },
+        { id: "ep3", title: "Nova temporada", seasonNumber: 2, episodeNumber: 1, video: "assets/series/c.mp4" }
     ];
     await fs.writeFile(path.join(root, "data/movies.js"), `export const getMovies=()=>${JSON.stringify(movies)}`);
-    await fs.writeFile(path.join(root, "data/series.js"), `export const getSeries=()=>${JSON.stringify([{ id:"luas",title:"Luas",contentRating:"Livre",seasons:[{seasonNumber:1,episodes}] }])}`);
+    await fs.writeFile(path.join(root, "data/series.js"), `export const getSeries=()=>${JSON.stringify([{ id:"luas",title:"Luas",contentRating:"Livre",seasons:[{seasonNumber:1,episodes:episodes.slice(0,2)},{seasonNumber:2,episodes:episodes.slice(2)}] }])}`);
     await fs.writeFile(path.join(root, "data/collections.js"), 'export const collections = [];');
     for (const item of [...movies, ...episodes]) {
         const filename = path.join(root, item.video);
@@ -94,6 +95,16 @@ try {
     assert.equal(card.seasons[0].episodes[0].mediaKey, "episode:ep1");
     const details = (await tv("/api/v1/tv/details/series%3Aluas?profileId=kids").then(response => response.json())).data;
     assert.equal(details.seasons[0].episodes.length, 1);
+    assert.equal(details.seasons[1].episodes.length, 1);
+    const paged = (await tv("/api/v1/tv/details/series%3Aluas?profileId=kids&paged=1").then(response => response.json())).data;
+    assert.equal(paged.seasons[0].episodesLoaded, true);
+    assert.equal(paged.seasons[1].episodesLoaded, false);
+    assert.equal(paged.seasons[1].episodeCount, 1);
+    assert.deepEqual(paged.seasons[1].episodes, []);
+    const season = (await tv("/api/v1/tv/details/series%3Aluas?profileId=kids&paged=1&season=2").then(response => response.json())).data;
+    assert.equal(season.seasons[0].episodesLoaded, false);
+    assert.deepEqual(season.seasons[1].episodes.map(item => item.mediaKey), ["episode:ep3"]);
+    assert.equal((await tv("/api/v1/tv/details/series%3Aluas?profileId=kids&paged=1&season=3")).status, 404);
     assert.equal((await tv("/api/v1/tv/details/series%3Aluas?profileId=adult")).status, 403);
     const row = (await tv("/api/v1/tv/home/rows/series?profileId=kids&offset=0").then(response => response.json())).data;
     assert.equal(row.items[0].mediaKey, "series:luas");

@@ -45,7 +45,7 @@ export function createDeviceController({ pairing, auth, profileSessions, setting
         if (networkTest) { const [, id, action] = networkTest; if (method === "GET" && !action) return success(response, networkDiagnostics.status(id, device.id)); if (method === "GET" && action === "stream") return networkDiagnostics.stream(id, device.id, request, response); if (method === "POST" && action === "cancel") return success(response, networkDiagnostics.cancel(id, device.id)); }
         if (path === "/api/tv/session" && method === "POST") { const token = String(request.headers?.["x-brasa-device-token"] || ""); response.setHeader("Set-Cookie", `brasa_device_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`); return success(response, { authenticated: true, device }); }
         if (path === "/api/tv/profiles" && method === "GET") return success(response, await tvServices.profiles(device));
-        if (path === "/api/tv/catalog" && method === "GET") { const profileId = await requireProfile(url.searchParams.get("profileId")); return success(response, await tvServices.catalog(device, profileId)); }
+        if (path === "/api/tv/catalog" && method === "GET") { const profileId = await requireProfile(url.searchParams.get("profileId")); return success(response, await tvServices.catalog(device, profileId, null, url.searchParams.get("compact") === "1")); }
         if (path === "/api/v1/tv/home" && method === "GET") { const profileId = await requireProfile(url.searchParams.get("profileId")); return success(response, await tvServices.home(device, profileId, url.searchParams.get("compact") === "1")); }
         const homeRow = path.match(/^\/api\/v1\/tv\/home\/rows\/([a-zA-Z0-9_-]+)$/);
         if (homeRow && method === "GET") {
@@ -57,7 +57,10 @@ export function createDeviceController({ pairing, auth, profileSessions, setting
         const details = path.match(/^\/api\/v1\/tv\/details\/(series:[a-zA-Z0-9._-]+)$/);
         if (details && method === "GET") {
             const profileId = await requireProfile(url.searchParams.get("profileId"));
-            return success(response, await tvServices.details(device, profileId, details[1]));
+            const rawSeason = url.searchParams.get("season");
+            const season = rawSeason === null ? null : Number(rawSeason);
+            if (season !== null && (!Number.isSafeInteger(season) || season < 0)) throw new NotFoundError("Temporada indisponível.");
+            return success(response, await tvServices.details(device, profileId, details[1], url.searchParams.get("paged") === "1", season));
         }
         if (path === "/api/v1/tv/search" && method === "GET") { const profileId = await requireProfile(url.searchParams.get("profileId")); return success(response, await tvServices.search(device, profileId, url.searchParams.get("q") || "")); }
         if (path === "/api/v1/tv/search-page" && method === "GET") {

@@ -92,6 +92,7 @@ fun DetailsScreen(
     onSignal: (String, Boolean) -> Unit,
     onBack: () -> Unit,
     onItem: (CatalogItem) -> Unit = {},
+    onLoadSeason: (Int) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     val item = state.selected ?: return MessagePanel("Conteúdo indisponível", "Volte e escolha outro item.", "Voltar", onBack)
@@ -132,6 +133,9 @@ fun DetailsScreen(
                 detailsListState.scrollToItem(0)
             }
         }
+    }
+    LaunchedEffect(item.mediaKey, selectedSeason?.seasonNumber, selectedSeason?.episodesLoaded) {
+        selectedSeason?.takeUnless { it.episodesLoaded }?.let { onLoadSeason(it.seasonNumber) }
     }
     DisposableEffect(item.mediaKey) { onDispose { if (!keepPreload) onCancelPreload() } }
 
@@ -200,7 +204,7 @@ fun DetailsScreen(
                 ) {
                     items(item.seasons, key = Season::seasonNumber) { season ->
                         BrasaButton(
-                            "Temporada ${season.seasonNumber.toString().padStart(2, '0')}  ·  ${season.episodes.size} episódios",
+                            "Temporada ${season.seasonNumber.toString().padStart(2, '0')}  ·  ${season.episodeCount ?: season.episodes.size} episódios",
                             { selectedSeasonNumber = season.seasonNumber },
                             modifier = focusMemory.modifier("season:" + season.seasonNumber),
                             style = if (season.seasonNumber == selectedSeasonNumber) BrasaButtonStyle.Primary else BrasaButtonStyle.Ghost,
@@ -216,6 +220,14 @@ fun DetailsScreen(
                     fontWeight = FontWeight.ExtraBold,
                 )
                 Spacer(Modifier.height(10.dp))
+                if (selectedSeason?.episodesLoaded == false) {
+                    BrasaButton(
+                        "Carregar episódios",
+                        { onLoadSeason(selectedSeason.seasonNumber) },
+                        modifier = Modifier.padding(horizontal = BrasaSpacing.safe),
+                        style = BrasaButtonStyle.Ghost,
+                    )
+                }
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = BrasaSpacing.safe, vertical = 10.dp),
                     state = episodesState,

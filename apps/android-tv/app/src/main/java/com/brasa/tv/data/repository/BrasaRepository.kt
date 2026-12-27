@@ -205,9 +205,9 @@ class BrasaRepository(
         return row.copy(items = row.items.map { it.withArtwork(base) })
     }
 
-    suspend fun details(profileId: String, key: String): CatalogItem {
+    suspend fun details(profileId: String, key: String, season: Int? = null): CatalogItem {
         val base = requireServer()
-        return api.details(base, profileId, key).withArtwork(base)
+        return api.details(base, profileId, key, season).withArtwork(base)
     }
 
     suspend fun kidsGroup(profileId:String,id:String): com.brasa.tv.core.model.HomeRow {

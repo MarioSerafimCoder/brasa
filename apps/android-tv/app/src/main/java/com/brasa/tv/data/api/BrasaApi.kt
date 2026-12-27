@@ -31,14 +31,19 @@ class BrasaApi(private val http:BrasaHttpClient,private val json:Json,private va
             if(pin.isNotEmpty()) put("pin",pin)
         }),ProfileAuthorization.serializer())
     suspend fun profiles(base:String)=http.get(base,"/api/tv/profiles",ListSerializer(Profile.serializer()))
-    suspend fun catalog(base:String,profileId:String)=http.get(base,"/api/tv/catalog?profileId=${enc(profileId)}",CatalogResponse.serializer())
+    suspend fun catalog(base:String,profileId:String)=http.get(base,"/api/tv/catalog?profileId=${enc(profileId)}&compact=1",CatalogResponse.serializer())
     suspend fun scanLibrary(base:String)=http.post(base,"/api/v1/tv/library/scan","{}",LibraryScanStatus.serializer())
     suspend fun libraryScanStatus(base:String)=http.get(base,"/api/v1/tv/library/scan",LibraryScanStatus.serializer())
     suspend fun home(base:String,profileId:String)=http.get(base,"/api/v1/tv/home?profileId=${enc(profileId)}&compact=1",HomeResponse.serializer())
     suspend fun homeRow(base: String, profileId: String, id: String, offset: Int) =
         http.get(base, "/api/v1/tv/home/rows/" + enc(id) + "?profileId=" + enc(profileId) + "&offset=" + offset, HomeRow.serializer())
-    suspend fun details(base: String, profileId: String, key: String) =
-        http.get(base, "/api/v1/tv/details/" + enc(key) + "?profileId=" + enc(profileId), CatalogItem.serializer())
+    suspend fun details(base: String, profileId: String, key: String, season: Int? = null): CatalogItem {
+        val filter = season?.let { "&season=" + it }.orEmpty()
+        return http.get(
+            base, "/api/v1/tv/details/" + enc(key) + "?profileId=" + enc(profileId) + "&paged=1" + filter,
+            CatalogItem.serializer(),
+        )
+    }
     suspend fun search(base:String,profileId:String,query:String)=http.get(base,"/api/v1/tv/search?profileId=${enc(profileId)}&q=${enc(query)}",ListSerializer(CatalogItem.serializer()))
     suspend fun searchPage(base: String, profileId: String, query: String, offset: Int) =
         http.get(base, "/api/v1/tv/search-page?profileId=${enc(profileId)}&q=${enc(query)}&offset=$offset&compact=1", SearchPage.serializer())

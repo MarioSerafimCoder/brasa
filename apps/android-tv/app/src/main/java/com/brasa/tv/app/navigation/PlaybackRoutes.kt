@@ -20,8 +20,10 @@ internal fun NavGraphBuilder.playbackRoutes(
 ) {
     composable(Routes.Details) {
         val state by stateRef
+        LaunchedEffect(state.profile?.id) { vm.loadCatalog() }
         DetailsScreen(
             state,
+            onLoadSeason = vm::loadSeason,
             onPlay = { vm.loadPlayback(it) { nav.navigate(Routes.Player) } },
             onItem = { vm.select(it) },
             onPlayFromStart = { vm.loadPlayback(it, true) { nav.navigate(Routes.Player) } },
