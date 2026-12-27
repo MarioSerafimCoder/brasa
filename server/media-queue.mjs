@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
+import { mediaDiagnostics } from "./media-integrity.mjs";
 import { probeMedia } from "./media-probe.mjs";
 import { decideAutomaticTvPreparation, decideMediaStrategy, isCurrentProbe, isProbeStillValid, TV_PREPARATION_REVISION } from "./media-compatibility.mjs";
 import { resolvePathInsideLibrary } from "./library-config.mjs";
@@ -127,8 +128,10 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
                     await store.update(job.key, { status: "pending", progress: 0, error: "" });
                 }
             } else {
+                const damaged = error.code === "MEDIA_SOURCE_DAMAGED";
                 await store.update(job.key, {
-                    status: cancelled ? "cancelled" : "failed",
+                    status: cancelled ? "cancelled" : damaged ? "corrupted" : "failed",
+                    ...(damaged && { strategy: "corrupted", automaticPreparation: false, sourceEvidence: error.evidence }),
                     error: cancelled ? "Processamento cancelado." : error.message.slice(0, 500),
                     ...(cancelled && { automaticPreparation: false })
                 });
@@ -185,12 +188,13 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
             : buildMediaPreparationArgs(original, partial, plan, settings);
         await store.update(key, { status: "processing", progress: 0, startedAt: new Date().toISOString() });
         let outputProbe;
+        let sourceEvidence = "";
         let effectiveDecision = decision;
         try {
             try {
-                await runFfmpeg(key, tools.ffmpegPath, buildArgs(decision), probeData.duration);
+                sourceEvidence = await runFfmpeg(key, tools.ffmpegPath, buildArgs(decision), probeData.duration);
             } catch (error) {
-                if (["cancelled", "preempted"].includes(error.message)) throw error;
+                if (error.code === "MEDIA_SOURCE_DAMAGED" || ["cancelled", "preempted"].includes(error.message)) throw error;
                 const hardwareFailure = ["h264_nvenc", "h264_qsv", "h264_amf"].includes(decision.videoAction);
                 const muxFailure = decision.tvOptimized && decision.videoAction === "copy" &&
                     /muxing|writing trailer|non.monoton|invalid argument/i.test(error.message);
@@ -198,13 +202,14 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
                 await retryFileOperation(() => fs.rm(partial, { force: true }));
                 effectiveDecision = { ...decision, videoAction: "libx264", ...(muxFailure && { audioAction: "aac" }) };
                 await store.update(key, { error: "Preparação inicial falhou. Tentando uma cópia com vídeo H.264 pela CPU." });
-                await runFfmpeg(key, tools.ffmpegPath, buildArgs(effectiveDecision), probeData.duration);
+                sourceEvidence = await runFfmpeg(key, tools.ffmpegPath, buildArgs(effectiveDecision), probeData.duration);
             }
             if (decision.tvOptimized) {
                 outputProbe = await retryFileOperation(() => probe(partial, tools.ffprobePath));
                 if (outputProbe.video?.codec !== "h264" || Math.abs(outputProbe.duration - probeData.duration) > 2 ||
                     outputProbe.audioTracks.length !== probeData.audioTracks.length ||
                     outputProbe.subtitleTracks.length !== textSubtitles(probeData).length) {
+                    if (sourceEvidence) throw damagedSource(sourceEvidence);
                     throw new Error("A cópia para TV ficou incompleta.");
                 }
                 if (!isProbeStillValid(probeData, await fs.stat(original))) throw new Error("O arquivo mudou durante a preparação para TV.");
@@ -233,7 +238,8 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
                 ...(outputProbe && { tvOptimized: true, probe: outputProbe })
             },
             completedAt: new Date().toISOString(),
-            error: ""
+            error: "",
+            sourceEvidence: ""
         });
     }
 
@@ -242,7 +248,7 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
             const child = spawnProcess(command, args, { windowsHide: true, shell: false });
             const entry = active.get(key);
             entry.child = child;
-            let buffer = "", lastSave = 0, lastError = "";
+            let buffer = "", lastSave = 0, lastError = "", sourceEvidence = "";
             child.stdout.on("data", (chunk) => {
                 buffer += chunk;
                 const lines = buffer.split(/\r?\n/);
@@ -257,12 +263,19 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
                     }
                 }
             });
-            child.stderr.on("data", (chunk) => { lastError = (lastError + chunk).slice(-4000); });
+            child.stderr.on("data", (chunk) => {
+                lastError = (lastError + chunk).slice(-4000);
+                // Keep input corruption evidence even after FFmpeg prints its final muxing summary.
+                sourceEvidence ||= mediaDiagnostics(lastError).evidence.find(line =>
+                    /EBML|packet corrupt|error reading header|moov atom not found/i.test(line)) || "";
+            });
             child.on("error", reject);
             child.on("close", (code) => {
                 if (entry.cancelled) return reject(new Error("cancelled"));
                 if (entry.preempted) return reject(new Error("preempted"));
-                code === 0 ? resolve() : reject(new Error(lastError.slice(-800) || `FFmpeg terminou com código ${code}.`));
+                if (code === 0) return resolve(sourceEvidence);
+                if (sourceEvidence) return reject(damagedSource(sourceEvidence));
+                reject(new Error(lastError.slice(-800) || `FFmpeg terminou com código ${code}.`));
             });
         });
     }
@@ -425,6 +438,12 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
         resume: () => { paused = false;store.setSettings({ paused: false });schedule(); },
         snapshot: () => ({ paused, queued: pending.map((job) => ({ mediaKey: job.key, type: job.kind, priority: job.priority, prepare: job.prepare })), active: [...active.values()].map((entry) => ({ mediaKey: entry.job.key, type: entry.job.kind, priority: entry.job.priority, prepare: entry.job.prepare })) })
     };
+}
+
+function damagedSource(evidence) {
+    return Object.assign(new Error("O arquivo original contém dados danificados. Substitua-o por uma cópia íntegra."), {
+        code: "MEDIA_SOURCE_DAMAGED", evidence
+    });
 }
 
 async function retryFileOperation(operation) {

@@ -87,6 +87,32 @@ try {
     assert.equal(items.a.output.tvOptimized, true);
     assert.equal(spawned, 0, "a reanálise deve preservar a cópia preparada");
 
+    const badSource = createMediaQueue({
+        rootDir: root,
+        store: { ...store, settings: async () => ({ autoPrepare: true, minimumFreeGb: 0 }) },
+        getTools: async () => ({ ffprobeAvailable: true, ffmpegAvailable: true, hardwareAcceleration: {} }),
+        resolveMedia: async key => media[key],
+        probe,
+        spawnProcess: () => {
+            const child = new EventEmitter();
+            child.stdout = new PassThrough();
+            child.stderr = new PassThrough();
+            queueMicrotask(() => {
+                child.stderr.write("[matroska,webm] invalid as first byte of an EBML number\\n");
+                child.stderr.write("mux summary ".repeat(350));
+                child.emit("close", 1);
+            });
+            return child;
+        }
+    });
+    await badSource.analyze("b", { automatic: true, prepare: true });
+    await waitFor(() => badSource.snapshot().active.length === 0 && badSource.snapshot().queued.length === 0);
+    assert.equal(items.b.status, "corrupted");
+    assert.match(items.b.error, /arquivo original contém dados danificados/i);
+    assert.match(items.b.sourceEvidence, /EBML/);
+    assert.equal(items.b.automaticPreparation, false);
+    assert.equal(await fs.stat(path.join(movieDirectory, "b.mkv")).then(info => info.isFile()), true);
+
     const children = [];
     const hls = createHlsSessionManager({
         rootDir: root,
