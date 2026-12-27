@@ -105,7 +105,9 @@ export function createMediaStateStore(root) {
     function change(mutate) {
         return serialize(async () => {
             const current = await read();
-            return commit(mutate(current), await readOptional(file));
+            const previous = await readOptional(file);
+            if (previous !== null) JSON.parse(previous);
+            return commit(mutate(current), previous);
         });
     }
 

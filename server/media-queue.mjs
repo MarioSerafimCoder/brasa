@@ -343,7 +343,10 @@ export function createMediaQueue({ rootDir, store, getTools, resolveMedia, probe
     async function preparedExists(item) {
         if (!item?.preparedPath) return false;
         const file = path.resolve(rootDir, item.preparedPath);
-        return insidePrepared(file) && Boolean(await fs.stat(file).then((stat) => stat.isFile() && stat.size > 0).catch(() => false));
+        if (!insidePrepared(file)) return false;
+        const stat = await fs.stat(file).catch(() => null);
+        if (!stat?.isFile() || !stat.size) return false;
+        return !item.output?.tvOptimized || isProbeStillValid(item.output.probe, stat);
     }
 
     async function removePrepared(key) {

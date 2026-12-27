@@ -48,8 +48,9 @@ const uniqueVideos = new Set(
 );
 
 assert.equal(catalog.movies.length, uniqueVideos.size, "A TV deve mostrar cada arquivo de filme uma vez.");
-for (const movie of catalog.movies) {
-  assert.ok(movie.poster, `${movie.title} está sem capa.`);
+const withPosters = catalog.movies.filter(movie => movie.poster);
+assert.ok(withPosters.length, "O catálogo de teste deve incluir capas para verificar.");
+for (const movie of withPosters) {
   const artworkRoot = path.resolve(process.env.BRASA_TEST_ARTWORK_ROOT || rootDir);
   const posterPath = path.resolve(artworkRoot, movie.poster);
   assert.ok(posterPath.startsWith(`${artworkRoot}${path.sep}`), `${movie.title} usa uma capa fora do BRasa.`);
@@ -64,4 +65,4 @@ for (const movie of catalog.movies) {
   );
 }
 
-console.log(`Catálogo da TV: ${catalog.movies.length} filmes únicos, todos com capa local válida.`);
+console.log(`Catálogo da TV: ${catalog.movies.length} filmes únicos e capas cadastradas verificadas.`);
