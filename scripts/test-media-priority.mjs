@@ -77,7 +77,7 @@ try {
         status: "ready",
         progress: 100,
         preparedPath: cached,
-        output: { tvOptimized: true }
+        output: { tvOptimized: true, probe: await probe(path.join(root, cached)) }
     });
     await queue.analyze("a", { automatic: true, prepare: true });
     await waitFor(() => queue.snapshot().active.length === 0 && queue.snapshot().queued.length === 0);
